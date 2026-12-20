@@ -14,8 +14,6 @@ import androidx.annotation.OptIn
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
 import com.example.mmtv.BuildConfig
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.*
@@ -202,16 +200,16 @@ fun PlayerScreen(
     val frameRateEstimator = remember(url) { FrameRateEstimator() }
     var measuredFps by remember(url) { mutableStateOf<Float?>(null) }
     var detailVideoFormat by remember(url) { mutableStateOf<Format?>(null) }
-    DisposableEffect(exoPlayer, url, detailsVisible) {
+    DisposableEffect(exoPlayer, url, detailsVisible, pictureOpen) {
         val frameListener = VideoFrameMetadataListener { presentationTimeUs, _, format, output ->
             diagnostics?.metadata(format, output)
-            frameRateEstimator.addFrame(presentationTimeUs)
+            if (detailsVisible) frameRateEstimator.addFrame(presentationTimeUs)
         }
-        if (detailsVisible) {
+        if (detailsVisible || pictureOpen) {
             exoPlayer.setVideoFrameMetadataListener(frameListener)
         }
         onDispose {
-            if (detailsVisible) {
+            if (detailsVisible || pictureOpen) {
                 exoPlayer.clearVideoFrameMetadataListener(frameListener)
             }
         }
@@ -229,7 +227,13 @@ fun PlayerScreen(
 
     // --- STATES ---
     var isPlaying by remember { mutableStateOf(true) }
-    var isBuffering by remember { mutableStateOf(false) }
+    var isBuffering by remember(owner) { mutableStateOf(false) }
+
+    fun refreshBuffering() {
+        isBuffering = viewModel.ownsPlayback(owner) &&
+            exoPlayer.playbackState == Player.STATE_BUFFERING && !exoPlayer.isPlaying
+    }
+
     var overlayState by remember(url) {
         mutableStateOf(
             if (openLiveOverlayInitially && isLiveStream) OverlayState.CHANNELS
@@ -241,13 +245,19 @@ fun PlayerScreen(
     var channelNumberJob by remember { mutableStateOf<Job?>(null) }
     var allChannelsLoadJob by remember { mutableStateOf<Job?>(null) }
     var videoResizeMode by remember(url) { mutableStateOf(VideoResizeMode.FIT) }
+    val devVod = BuildConfig.IS_DEV && isTimelinePlayback && !isLiveStream && !isActualLiveRoute
+    val pauseForControls = remember { BuildConfig.IS_DEV && sessionManager.pauseForControls }
+    var pausedByControls by remember(owner) { mutableStateOf(false) }
+    var playRequested by remember(owner) { mutableStateOf(exoPlayer.playWhenReady) }
+    var controlsOpen by remember(owner) { mutableStateOf(false) }
+    var interaction by remember(owner) { mutableIntStateOf(0) }
     var vodControlsDismissed by remember(url) { mutableStateOf(false) }
     var isCurrentMediaSeekable by remember(url) { mutableStateOf(false) }
     val showVodControls = media != null &&
         isTimelinePlayback &&
         !isActualLiveRoute &&
         (!isCatchupPlayback || isCurrentMediaSeekable) &&
-        (showSeekFeedback || !isPlaying || pictureOpen || returningToPicture) &&
+        (controlsOpen || showSeekFeedback || !isPlaying || pictureOpen || returningToPicture) &&
         !vodControlsDismissed
 
     var seekMessage by remember { mutableStateOf("") }
@@ -474,11 +484,13 @@ fun PlayerScreen(
         }
     }
 
-    fun closeVodControlsAndResume() {
-        if (!exoPlayer.isPlaying) {
-            exoPlayer.play()
+    fun dismissControls(resume: Boolean = !devVod || pausedByControls) {
+        controlsOpen = false
+        pausedByControls = false
+        if (resume) {
+            if (!exoPlayer.isPlaying) exoPlayer.play()
+            isPlaying = true
         }
-        isPlaying = true
         vodControlsDismissed = true
         showSeekFeedback = false
         mainFocusRequester.safeFocus()
@@ -492,7 +504,7 @@ fun PlayerScreen(
     }
 
     BackHandler(enabled = showVodControls && overlayState == OverlayState.NONE) {
-        closeVodControlsAndResume()
+        dismissControls()
     }
 
     fun performSeek(offsetMs: Long, isLongPress: Boolean = false) {
@@ -525,6 +537,7 @@ fun PlayerScreen(
     }
 
     fun setPlayback(playing: Boolean) {
+        pausedByControls = false
         vodControlsDismissed = false
         if (playing) {
             exoPlayer.play()
@@ -546,8 +559,25 @@ fun PlayerScreen(
         seekJob = scope.launch { delay(2500); showSeekFeedback = false }
     }
 
+    fun openControls() {
+        controlsOpen = true
+        interaction++
+        vodControlsDismissed = false
+        if (pauseForControls && exoPlayer.playWhenReady) {
+            setPlayback(false)
+            pausedByControls = true
+        }
+    }
+
+    LaunchedEffect(controlsOpen, interaction, playRequested, pictureOpen, overlayState) {
+        if (controlsOpen && playRequested && !pictureOpen && overlayState == OverlayState.NONE) {
+            delay(5000)
+            dismissControls(resume = false)
+        }
+    }
+
     fun togglePlayback() {
-        setPlayback(!exoPlayer.isPlaying)
+        setPlayback(if (devVod) !exoPlayer.playWhenReady else !exoPlayer.isPlaying)
     }
 
     fun formatTime(ms: Long): String {
@@ -563,7 +593,12 @@ fun PlayerScreen(
         }
     }
 
+    var trackReturnFocus by remember(owner) { mutableStateOf<FocusRequester?>(null) }
+
     fun openTrackModal(state: OverlayState, returnFocus: QuickInfoFocusTarget) {
+        if (devVod && showVodControls) {
+            trackReturnFocus = if (state == OverlayState.SUBTITLES) subtitleIconFocusRequester else audioIconFocusRequester
+        }
         val openedFromQuickInfo = isLiveStream && overlayState == OverlayState.QUICK_INFO
         trackModalReturnState = if (openedFromQuickInfo) OverlayState.QUICK_INFO else OverlayState.NONE
         if (openedFromQuickInfo) {
@@ -638,6 +673,7 @@ fun PlayerScreen(
     LaunchedEffect(exoPlayer, url) {
         var counter = 0
         while (true) {
+            if (isBuffering) refreshBuffering()
             currentPosition = exoPlayer.currentPosition
             duration = exoPlayer.duration
             if (isCatchupPlayback) {
@@ -762,6 +798,13 @@ fun PlayerScreen(
                 return true
             }
 
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                if (devVod && viewModel.ownsPlayback(owner)) {
+                    playRequested = playWhenReady
+                    if (playWhenReady) pausedByControls = false
+                }
+            }
+
             override fun onIsPlayingChanged(playing: Boolean) {
                 if (!viewModel.ownsPlayback(owner)) return
                 if (playing && startedAt == null) {
@@ -772,11 +815,20 @@ fun PlayerScreen(
                 videoFormat = exoPlayer.videoFormat
                 audioFormat = exoPlayer.audioFormat
             }
+
+            // Read the final state after Media3 has delivered the whole seek event batch.
+            override fun onEvents(player: Player, events: Player.Events) {
+                if (events.contains(Player.EVENT_PLAYBACK_STATE_CHANGED) ||
+                    events.contains(Player.EVENT_IS_PLAYING_CHANGED) ||
+                    events.contains(Player.EVENT_POSITION_DISCONTINUITY)) {
+                    refreshBuffering()
+                }
+            }
+
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (!viewModel.ownsPlayback(owner)) return
                 isCurrentMediaSeekable = exoPlayer.isCurrentMediaItemSeekable &&
                     exoPlayer.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
-                isBuffering = playbackState == Player.STATE_BUFFERING
                 videoFormat = exoPlayer.videoFormat
                 audioFormat = exoPlayer.audioFormat
                 
@@ -794,6 +846,8 @@ fun PlayerScreen(
             }
         }
         exoPlayer.addListener(listener)
+        refreshBuffering()
+        if (devVod) playRequested = exoPlayer.playWhenReady
         onDispose {
             exoPlayer.removeListener(listener)
             if (!viewModel.ownsPlayback(owner)) return@onDispose
@@ -840,9 +894,14 @@ fun PlayerScreen(
             OverlayState.FAVORITE_TIMELINE -> {
                 // FavoriteEpgTimeline owns focus and D-pad navigation while mounted.
             }
-            else -> { 
-                delay(50)
-                mainFocusRequester.safeFocus() 
+            else -> {
+                val target = trackReturnFocus
+                trackReturnFocus = null
+                if (target != null && showVodControls) target.safeFocus()
+                else {
+                    delay(50)
+                    mainFocusRequester.safeFocus()
+                }
             }
         }
     }
@@ -882,7 +941,7 @@ fun PlayerScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black)
-                .pointerInput(Unit) {
+                .pointerInput(owner, viewModel.isTvMode) {
                     if (!viewModel.isTvMode) {
                         detectTapGestures(
                             onTap = {
@@ -893,6 +952,10 @@ fun PlayerScreen(
                                         quickInfoFocusTarget = QuickInfoFocusTarget.TV_TABLE
                                         overlayState = OverlayState.QUICK_INFO
                                     } else {
+                                        if (devVod) {
+                                            if (controlsOpen) dismissControls() else openControls()
+                                            return@detectTapGestures
+                                        }
                                         showSeekFeedback = !showSeekFeedback
                                         if (showSeekFeedback) {
                                             vodControlsDismissed = false
@@ -962,6 +1025,9 @@ fun PlayerScreen(
                 }
                 .onPreviewKeyEvent { keyEvent ->
                     val nativeEvent = keyEvent.nativeKeyEvent
+                    if (devVod && showVodControls && nativeEvent.action == KeyEvent.ACTION_DOWN) {
+                        interaction++
+                    }
                     val isCenterKey = nativeEvent.keyCode == KeyEvent.KEYCODE_DPAD_CENTER ||
                         nativeEvent.keyCode == KeyEvent.KEYCODE_ENTER
                     if (consumeOverlayOpeningCenterKey && isCenterKey) {
@@ -1061,7 +1127,7 @@ fun PlayerScreen(
                             when (overlayState) {
                                 OverlayState.QUICK_INFO -> true
                                 OverlayState.NONE -> {
-                                    if (showNextEpisodeButton) {
+                                    if (showNextEpisodeButton && !(devVod && showVodControls)) {
                                         nextEpisodeButtonFocusRequester.safeFocus()
                                         true
                                     } else if (isActualLiveRoute) {
@@ -1069,7 +1135,8 @@ fun PlayerScreen(
                                         overlayState = OverlayState.EPG_INFO
                                         true
                                     } else {
-                                        if (!showSeekFeedback) {
+                                        if (devVod) openControls()
+                                        else if (!showSeekFeedback) {
                                             vodControlsDismissed = false
                                             showSeekFeedback = true
                                             seekJob?.cancel()
@@ -1177,11 +1244,11 @@ fun PlayerScreen(
                                         true
                                     } else if (isTimelinePlayback) {
                                         overlayDecision = if (isCatchupPlayback) "CATCHUP_CONTROLS" else "OTHER"
-                                        centerAction = "toggle_playback"
+                                        centerAction = if (devVod) "open_controls" else "toggle_playback"
                                         isCurrentMediaSeekable = playerSeekable && seekCommandAvailable
                                         focusContinueWatchingOnOpen = true
                                         consumeOverlayOpeningCenterKey = true
-                                        togglePlayback()
+                                        if (devVod) openControls() else togglePlayback()
                                         true
                                     } else false
                                 } else false
@@ -1218,7 +1285,7 @@ fun PlayerScreen(
                                         channelNumberJob = null
                                         channelNumberBuffer = ""
                                     }
-                                    showVodControls && overlayState == OverlayState.NONE -> closeVodControlsAndResume()
+                                    showVodControls && overlayState == OverlayState.NONE -> dismissControls()
                                     overlayState == OverlayState.NONE -> {
                                         viewModel.endPlayback(owner)
                                         onBackPressed()
@@ -1365,14 +1432,14 @@ fun PlayerScreen(
         ) {
             VodControlOverlay(
                 pictureFocus = pictureFocus,
-                onPicture = if (isCatchupPlayback) null else openPicture,
+                onPicture = if (devVod) openPicture else null,
                 title = presentationTitle,
                 poster = presentationPoster,
                 rating = presentationRating,
                 metadata = presentationMetadata,
                 description = presentationDescription,
                 currentEpisodeLabel = currentEpisodeLabel,
-                isPlaying = isPlaying,
+                isPlaying = if (devVod) playRequested else isPlaying,
                 currentPosition = currentPosition,
                 duration = duration,
                 accumulatedSeekMs = accumulatedSeekMs,
@@ -1397,7 +1464,10 @@ fun PlayerScreen(
                         currentPosition = target
                     }
                 },
-                onContinueWatching = { closeVodControlsAndResume() },
+                onContinueWatching = {
+                    if (devVod && exoPlayer.playWhenReady) setPlayback(false)
+                    else dismissControls(resume = true)
+                },
                 onToggleSubtitles = {
                     openTrackModal(OverlayState.SUBTITLES, QuickInfoFocusTarget.SUBTITLES)
                 },
@@ -1407,7 +1477,7 @@ fun PlayerScreen(
             )
         }
 
-        if (isBuffering) {
+        if (active && isBuffering) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = viewModel.currentThemeColor, modifier = Modifier.size(64.dp), strokeWidth = 6.dp)
             }
@@ -1459,7 +1529,7 @@ fun PlayerScreen(
 
         // --- NEXT EPISODE BUTTON ---
         AnimatedVisibility(
-            visible = isNextEpisodeVisible,
+            visible = isNextEpisodeVisible && !(devVod && showVodControls),
             enter = fadeIn() + slideInHorizontally(initialOffsetX = { it }),
             exit = fadeOut() + slideOutHorizontally(targetOffsetX = { it }),
             modifier = Modifier.align(Alignment.BottomEnd).padding(bottom = 48.dp, end = 48.dp)
@@ -1733,7 +1803,7 @@ fun PlayerScreen(
             }
         }
         if (pictureOpen && diagnostics != null) {
-            PictureDialog(exoPlayer, diagnostics, { if (detailsVisible) speed else owner.sample() }) {
+            PictureDialog(exoPlayer, diagnostics, owner) {
                 pictureOpen = false
                 returningToPicture = true
             }
@@ -1879,7 +1949,7 @@ fun VodControlOverlay(
                     color = AccentColor,
                     fontWeight = FontWeight.Black
                 )
-            } else if (!isPlaying) {
+            } else if (!isPlaying && onPicture == null) {
                 Surface(
                     shape = CircleShape,
                     color = Color(0xFF141414),
@@ -1912,68 +1982,128 @@ fun VodControlOverlay(
 
             val progress = if (duration > 0) currentPosition.toFloat() / duration else 0f
             var timelineFocused by remember { mutableStateOf(false) }
-            Surface(
-                onClick = {},
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(60.dp)
-                    .focusRequester(timelineFocusRequester)
-                    .onFocusChanged { timelineFocused = it.isFocused }
-                    .onPreviewKeyEvent {
-                        when (it.nativeKeyEvent.keyCode) {
-                            KeyEvent.KEYCODE_DPAD_LEFT -> {
-                                if (it.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) onSeekBy(-10_000L)
-                                true
+            val nextShortcut = onPicture != null && onPlayNext != null
+            var focusedIcon by remember { mutableStateOf<FocusRequester?>(null) }
+            val onIconFocus: (FocusRequester, Boolean) -> Unit = { icon, focused ->
+                if (focused) focusedIcon = icon
+                else if (focusedIcon === icon) focusedIcon = null
+            }
+            val playLabel = if (isPlaying) "Pausa" else "Fortsätt titta"
+            val formatLabel = "Bildformat · $videoResizeModeLabel"
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Surface(
+                    onClick = {},
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(60.dp)
+                        .focusRequester(timelineFocusRequester)
+                        .onFocusChanged { timelineFocused = it.isFocused }
+                        .onPreviewKeyEvent {
+                            when (it.nativeKeyEvent.keyCode) {
+                                KeyEvent.KEYCODE_DPAD_LEFT -> {
+                                    if (it.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) onSeekBy(-10_000L)
+                                    true
+                                }
+                                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                                    if (it.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) onSeekBy(10_000L)
+                                    true
+                                }
+                                KeyEvent.KEYCODE_DPAD_DOWN -> {
+                                    if (it.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) continueWatchingFocusRequester.requestFocus()
+                                    true
+                                }
+                                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> true
+                                KeyEvent.KEYCODE_DPAD_UP -> {
+                                    if (nextShortcut && it.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) nextControlFocusRequester.requestFocus()
+                                    true
+                                }
+                                else -> false
                             }
-                            KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                                if (it.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) onSeekBy(10_000L)
-                                true
+                        },
+                    shape = RoundedCornerShape(8.dp),
+                    border = if (timelineFocused) androidx.compose.foundation.BorderStroke(3.dp, AccentColor) else androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF2A2A2A)),
+                    color = Color.Black.copy(alpha = 0.85f),
+                    contentColor = Color.White
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "${formatTimelineTime(currentPosition)} / ${formatTimelineTime(duration)}",
+                                maxLines = 1,
+                                style = MaterialTheme.typography.titleLarge,
+                                fontSize = if (onPicture != null && !isTvMode) 14.sp else MaterialTheme.typography.titleLarge.fontSize,
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold
+                            )
+                            if (onPicture != null && !isPlaying) {
+                                Icon(Icons.Default.Pause, "Pausad", Modifier.padding(start = 8.dp).size(20.dp), tint = SettingsMint)
                             }
-                            KeyEvent.KEYCODE_DPAD_DOWN -> {
-                                if (it.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) continueWatchingFocusRequester.requestFocus()
-                                true
-                            }
-                            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> true
-                            KeyEvent.KEYCODE_DPAD_UP -> true
-                            else -> false
                         }
-                    },
-                shape = RoundedCornerShape(8.dp),
-                border = if (timelineFocused) androidx.compose.foundation.BorderStroke(3.dp, AccentColor) else androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF2A2A2A)),
-                color = Color.Black.copy(alpha = 0.85f),
-                contentColor = Color.White
-            ) {
-                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
-                    Text(
-                        text = "${formatTimelineTime(currentPosition)} / ${formatTimelineTime(duration)}",
-                        style = MaterialTheme.typography.titleLarge,
-                        color = Color.White,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(6.dp)
-                            .clip(CircleShape)
-                            .background(Color(0xFF303030))
-                    ) {
+                        Spacer(modifier = Modifier.height(6.dp))
                         Box(
                             modifier = Modifier
-                                .fillMaxWidth(progress.coerceIn(0f, 1f))
-                                .fillMaxHeight()
-                                .background(AccentColor)
-                        )
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFF303030))
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(progress.coerceIn(0f, 1f))
+                                    .fillMaxHeight()
+                                    .background(AccentColor)
+                            )
+                        }
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
+            if (onPicture != null) {
+                val hint = when (focusedIcon) {
+                    continueWatchingFocusRequester -> playLabel
+                    subtitleIconFocusRequester -> "Undertexter"
+                    audioIconFocusRequester -> "Ljudspråk"
+                    resizeModeFocusRequester -> formatLabel
+                    pictureFocus -> "Bildinfo"
+                    nextControlFocusRequester -> "Nästa avsnitt"
+                    else -> null
+                }
+                Box(Modifier.fillMaxWidth().height(if (isTvMode) 38.dp else 32.dp),
+                    contentAlignment = Alignment.CenterStart) {
+                    if (hint != null) {
+                        Text(hint, Modifier.background(SettingsBase, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 12.dp, vertical = 3.dp),
+                            color = Color.White, fontSize = if (isTvMode) 14.sp else 13.sp,
+                            lineHeight = 18.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                val count = if (nextShortcut) 6 else 5
+                Row(Modifier.widthIn(max = 64.dp * count - 8.dp).fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    VodIcon(onIconFocus, if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                        playLabel, continueWatchingFocusRequester,
+                        onContinueWatching, up = timelineFocusRequester, right = subtitleIconFocusRequester)
+                    VodIcon(onIconFocus, Icons.Default.Subtitles, "Undertexter", subtitleIconFocusRequester,
+                        onToggleSubtitles, timelineFocusRequester, continueWatchingFocusRequester, audioIconFocusRequester)
+                    VodIcon(onIconFocus, Icons.AutoMirrored.Filled.VolumeUp, "Ljudspråk", audioIconFocusRequester,
+                        onToggleAudioTracks, timelineFocusRequester, subtitleIconFocusRequester, resizeModeFocusRequester)
+                    VodIcon(onIconFocus, Icons.Default.AspectRatio, formatLabel, resizeModeFocusRequester,
+                        onCycleVideoResizeMode, timelineFocusRequester, audioIconFocusRequester, pictureFocus)
+                    VodIcon(onIconFocus, Icons.Default.Tv, "Bildinfo", pictureFocus, onPicture,
+                        timelineFocusRequester, resizeModeFocusRequester,
+                        if (nextShortcut) nextControlFocusRequester else null)
+                    if (nextShortcut) {
+                        VodIcon(onIconFocus, Icons.Default.SkipNext, "Nästa avsnitt", nextControlFocusRequester,
+                            onPlayNext, up = timelineFocusRequester, left = pictureFocus)
+                    }
+                }
+                return@Column
+            }
 
+            Spacer(modifier = Modifier.height(8.dp))
             var continueWatchingFocused by remember { mutableStateOf(false) }
             Row(
-                modifier = Modifier.fillMaxWidth()
-                    .then(if (onPicture != null) Modifier.horizontalScroll(rememberScrollState()) else Modifier),
+                modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.Start,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -2188,8 +2318,6 @@ fun VodControlOverlay(
                                     KeyEvent.KEYCODE_DPAD_RIGHT -> {
                                         if (onPlayNext != null) {
                                             if (it.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) nextControlFocusRequester.requestFocus()
-                                        } else if (onPicture != null && it.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) {
-                                            pictureFocus.requestFocus()
                                         }
                                         true
                                     }
@@ -2237,10 +2365,7 @@ fun VodControlOverlay(
                                             if (it.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) resizeModeFocusRequester.requestFocus()
                                             true
                                         }
-                                        KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                                            if (onPicture != null && it.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) pictureFocus.requestFocus()
-                                            true
-                                        }
+                                        KeyEvent.KEYCODE_DPAD_RIGHT -> true
                                         else -> false
                                     }
                                 },
@@ -2264,11 +2389,51 @@ fun VodControlOverlay(
                             }
                         }
                     }
-                if (onPicture != null) {
-                    Spacer(Modifier.width(8.dp))
-                    PictureButton(pictureFocus, timelineFocusRequester,
-                        if (onPlayNext != null) nextControlFocusRequester else resizeModeFocusRequester, onPicture)
+            }
+        }
+    }
+}
+
+@Composable
+private fun RowScope.VodIcon(
+    onIconFocus: (FocusRequester, Boolean) -> Unit,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    focus: FocusRequester,
+    action: () -> Unit,
+    up: FocusRequester? = null,
+    left: FocusRequester? = null,
+    right: FocusRequester? = null,
+    down: FocusRequester? = null
+) {
+    var focused by remember { mutableStateOf(false) }
+    Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+        Surface(
+            onClick = action,
+            modifier = Modifier.widthIn(max = 56.dp).fillMaxWidth().aspectRatio(1f).focusRequester(focus)
+                .onFocusChanged {
+                    focused = it.isFocused
+                    onIconFocus(focus, focused)
                 }
+                .onPreviewKeyEvent {
+                    val event = it.nativeKeyEvent
+                    val target = when (event.keyCode) {
+                        KeyEvent.KEYCODE_DPAD_LEFT -> left
+                        KeyEvent.KEYCODE_DPAD_RIGHT -> right
+                        KeyEvent.KEYCODE_DPAD_UP -> up
+                        KeyEvent.KEYCODE_DPAD_DOWN -> down
+                        else -> return@onPreviewKeyEvent false
+                    }
+                    if (event.action == KeyEvent.ACTION_DOWN) target?.requestFocus()
+                    true
+                },
+            shape = RoundedCornerShape(14.dp),
+            color = SettingsBase.copy(alpha = .92f),
+            border = if (focused) androidx.compose.foundation.BorderStroke(3.dp, SettingsFocus)
+                else androidx.compose.foundation.BorderStroke(1.dp, SettingsLine)
+        ) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Icon(icon, label, Modifier.fillMaxSize(.5f), tint = if (focused) SettingsFocus else Color.White)
             }
         }
     }

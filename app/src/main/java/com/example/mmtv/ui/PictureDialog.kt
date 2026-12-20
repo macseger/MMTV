@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -35,34 +34,6 @@ import kotlinx.coroutines.withContext
 private const val Missing = "Ej tillgängligt"
 private val Figures = TextStyle(fontFeatureSettings = "tnum", fontSize = 14.sp, lineHeight = 18.sp)
 
-@Composable
-internal fun PictureButton(focus: FocusRequester, up: FocusRequester, left: FocusRequester, open: () -> Unit) {
-    var focused by remember { mutableStateOf(false) }
-    Surface(
-        onClick = open,
-        modifier = Modifier.size(124.dp, 58.dp).focusRequester(focus).onFocusChanged { focused = it.isFocused }
-            .onPreviewKeyEvent {
-                val event = it.nativeKeyEvent
-                val target = when (event.keyCode) {
-                    KeyEvent.KEYCODE_DPAD_LEFT -> left
-                    KeyEvent.KEYCODE_DPAD_UP -> up
-                    KeyEvent.KEYCODE_DPAD_RIGHT -> null
-                    else -> return@onPreviewKeyEvent false
-                }
-                if (event.action == KeyEvent.ACTION_DOWN) target?.requestFocus()
-                true
-            },
-        shape = RoundedCornerShape(8.dp), color = SettingsPanel,
-        border = if (focused) BorderStroke(3.dp, SettingsFocus) else BorderStroke(1.dp, SettingsLine)
-    ) {
-        Row(Modifier.fillMaxSize(), Arrangement.Center, Alignment.CenterVertically) {
-            Icon(Icons.Default.Tv, null, Modifier.size(21.dp), tint = SettingsMint)
-            Spacer(Modifier.width(6.dp))
-            Text("Bildinfo", color = Color.White, fontSize = 14.sp)
-        }
-    }
-}
-
 private fun ConnectivityManager.connection(): String? = runCatching {
     val caps = getNetworkCapabilities(activeNetwork) ?: return null
     when {
@@ -75,7 +46,7 @@ private fun ConnectivityManager.connection(): String? = runCatching {
 
 private data class Reading(
     val video: VideoSample?, val quality: String?, val display: ScreenMode?,
-    val transfer: PlaybackTraffic.Sample?, val bitrate: String?, val connection: String?,
+    val bitrate: String?, val connection: String?,
     val buffer: String?, val dropped: Int?
 )
 
@@ -84,10 +55,9 @@ private data class Reading(
 @Composable
 internal fun PictureDialog(
     player: ExoPlayer, observer: VideoDiagnostics.Observer,
-    speed: () -> PlaybackTraffic.Sample?, close: () -> Unit
+    traffic: PlaybackTraffic, close: () -> Unit
 ) {
     val view = LocalView.current
-    val currentSpeed by rememberUpdatedState(speed)
     val reading by produceState<Reading?>(null, player, observer, view) {
         val network = view.context.getSystemService(ConnectivityManager::class.java)
         while (true) {
@@ -97,9 +67,15 @@ internal fun PictureDialog(
             val quality = format?.takeIf { it.width > 0 && it.height > 0 }?.let {
                 videoQualityLabel(it.width, it.height)
             }
-            val bitrate = format?.averageBitrate?.takeIf { it > 0 }?.let { (it / 1e6f).rate("Mbit/s") }
+            val average = format?.averageBitrate?.takeIf { it > 0 } ?: video?.bitrate
+            val peak = format?.peakBitrate?.takeIf { it > 0 }
+            val bitrate = when {
+                average != null -> (average / 1e6f).rate("Mbit/s")
+                peak != null -> "Max " + (peak / 1e6f).rate("Mbit/s")
+                else -> null
+            }
             val dropped = player.videoDecoderCounters?.let { it.ensureUpdated(); it.droppedBufferCount }
-            value = Reading(video, quality, view.display?.readMode(), currentSpeed(), bitrate, connection,
+            value = Reading(video, quality, view.display?.readMode(), bitrate, connection,
                 player.totalBufferedDuration.takeIf { it >= 0 }?.let { (it / 1000f).rate("s") }, dropped)
             delay(1000)
         }
@@ -132,9 +108,7 @@ internal fun PictureDialog(
             Column(Modifier.padding(16.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Metric("Bildinfo · Källa", data?.quality)
-                    val rate = data?.transfer
-                    Metric(if (rate?.previous == true) "Senaste överföring" else "Överföring",
-                        rate?.let { (it.bitsPerSecond / 1e6f).rate("Mbit/s") })
+                    key(traffic) { TransferMetric(traffic) }
                     IconButton(onClick = close, modifier = Modifier.focusRequester(focus)
                         .onFocusChanged { focused = it.isFocused }
                         .border(2.dp, if (focused) SettingsFocus else Color.Transparent, RoundedCornerShape(12.dp))) {
@@ -163,6 +137,32 @@ internal fun PictureDialog(
             }
         }
         LaunchedEffect(focus) { focus.requestFocus() }
+    }
+}
+
+@Composable
+private fun TransferMetric(traffic: PlaybackTraffic) {
+    val speed by produceState<Long?>(null, traffic) {
+        while (true) {
+            value = traffic.pictureBitsPerSecond()
+            delay(PlaybackTraffic.PICTURE_INTERVAL_MS)
+        }
+    }
+    Column(Modifier.width(172.dp)) {
+        Text("Överföringshastighet", color = SettingsMuted, fontSize = 13.sp)
+        val style = Figures.copy(fontSize = 20.sp, lineHeight = 24.sp, fontWeight = FontWeight.Bold)
+        val rate = speed
+        if (rate == null) {
+            Text(Missing, style = style, color = SettingsMint)
+        } else {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(String.format(java.util.Locale.forLanguageTag("sv-SE"), "%.2f", rate / 1e6),
+                    modifier = Modifier.width(94.dp), maxLines = 1, style = style,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.End, color = SettingsMint)
+                Spacer(Modifier.width(6.dp))
+                Text("Mbit/s", style = style, color = SettingsMint, maxLines = 1)
+            }
+        }
     }
 }
 

@@ -2,6 +2,7 @@ package com.example.mmtv.ui
 
 import android.hardware.display.DisplayManager
 import android.media.MediaCodecList
+import android.media.MediaFormat
 import android.os.Build
 import android.view.Display
 import androidx.annotation.OptIn
@@ -33,7 +34,8 @@ private const val Missing = "Ej tillgängligt"
 
 internal data class VideoSample(
     val size: String?, val fps: Float?, val dynamicRange: String?, val space: String?,
-    val codec: String?, val decoder: String?, val tunneled: Boolean
+    val codec: String?, val decoder: String?, val tunneled: Boolean,
+    val bitrate: Int? = null
 )
 
 // The player is cleared before Settings opens. Retain only the last rendered video
@@ -43,19 +45,60 @@ internal class VideoDiagnostics {
     var last by mutableStateOf<VideoSample?>(null)
         private set
 
+    private data class DecoderInfo(
+        val format: Format, val fps: Float?, val space: String?, val range: String?,
+        val hdrPlus: Boolean, val bitrate: Int?
+    )
+
     inner class Observer(private val player: ExoPlayer) : AnalyticsListener {
-        @Volatile private var plusFormat: Format? = null
+        @Volatile private var outputInfo: DecoderInfo? = null
         private var shown: Format? = null
-        private var checkedOutput: android.media.MediaFormat? = null
+        private var checkedOutput: MediaFormat? = null
 
-        fun current(): VideoSample? = if (rendered && shown != null) last else null
+        fun current(): VideoSample? {
+            if (!rendered) return null
+            val format = shown ?: return null
+            val sample = last ?: return null
+            val info = outputInfo?.takeIf { it.format === format } ?: return sample
+            return sample.copy(
+                fps = sample.fps ?: info.fps,
+                space = sample.space ?: info.space,
+                dynamicRange = when {
+                    sample.dynamicRange == "Dolby Vision" -> sample.dynamicRange
+                    info.hdrPlus -> "HDR10+"
+                    else -> sample.dynamicRange ?: info.range
+                },
+                bitrate = info.bitrate
+            )
+        }
 
-        fun metadata(format: Format, output: android.media.MediaFormat?) {
-            if (output == null || checkedOutput === output) return
+        // Copy metadata only when the codec changes its output format.
+        fun metadata(format: Format, output: MediaFormat?) {
+            if (output == null || (checkedOutput === output && outputInfo?.format === format)) return
             checkedOutput = output
-            if (Build.VERSION.SDK_INT >= 29 && output.containsKey(android.media.MediaFormat.KEY_HDR10_PLUS_INFO)) {
-                plusFormat = format
+            fun number(key: String): Number? {
+                if (!output.containsKey(key)) return null
+                return runCatching { output.getInteger(key) }.getOrNull()
+                    ?: runCatching { output.getFloat(key) }.getOrNull()
             }
+            outputInfo = DecoderInfo(
+                format,
+                number(MediaFormat.KEY_FRAME_RATE)?.toFloat()?.takeIf { it.isFinite() && it > 0 },
+                when (number(MediaFormat.KEY_COLOR_STANDARD)?.toInt()) {
+                    MediaFormat.COLOR_STANDARD_BT709 -> "BT.709"
+                    MediaFormat.COLOR_STANDARD_BT601_NTSC, MediaFormat.COLOR_STANDARD_BT601_PAL -> "BT.601"
+                    MediaFormat.COLOR_STANDARD_BT2020 -> "BT.2020"
+                    else -> null
+                },
+                when (number(MediaFormat.KEY_COLOR_TRANSFER)?.toInt()) {
+                    MediaFormat.COLOR_TRANSFER_SDR_VIDEO -> "SDR"
+                    MediaFormat.COLOR_TRANSFER_ST2084 -> "HDR (PQ)"
+                    MediaFormat.COLOR_TRANSFER_HLG -> "HLG"
+                    else -> null
+                },
+                Build.VERSION.SDK_INT >= 29 && output.containsKey(MediaFormat.KEY_HDR10_PLUS_INFO),
+                number(MediaFormat.KEY_BIT_RATE)?.toInt()?.takeIf { it > 0 }
+            )
         }
 
         private var decoder: String? = null
@@ -97,7 +140,7 @@ internal class VideoDiagnostics {
             val range = when {
                 format.sampleMimeType == MimeTypes.VIDEO_DOLBY_VISION ||
                     format.codecs?.substringBefore('.')?.lowercase() in dolbyVisionPrefixes -> "Dolby Vision"
-                plusFormat === format -> "HDR10+"
+                outputInfo?.let { it.format === format && it.hdrPlus } == true -> "HDR10+"
                 color == null -> null
                 color.colorTransfer == C.COLOR_TRANSFER_HLG -> "HLG"
                 color.colorTransfer == C.COLOR_TRANSFER_ST2084 -> when {
@@ -130,7 +173,7 @@ internal class VideoDiagnostics {
         fun supplement(format: Format?, fps: Float?) {
             if (!rendered || format == null || format !== shown) return
             val sample = last ?: return
-            val range = if (plusFormat === format && sample.dynamicRange != "Dolby Vision") "HDR10+" else sample.dynamicRange
+            val range = if (outputInfo?.let { it.format === format && it.hdrPlus } == true && sample.dynamicRange != "Dolby Vision") "HDR10+" else sample.dynamicRange
             if (range != sample.dynamicRange || (sample.fps == null && fps != null)) {
                 last = sample.copy(fps = sample.fps ?: fps, dynamicRange = range)
             }

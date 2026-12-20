@@ -257,6 +257,19 @@ internal fun SettingsScreen(
                             value = if (autoPlayEnabled) stringResource(R.string.on) else stringResource(R.string.off),
                             onClick = { onToggleAutoPlay(!autoPlayEnabled) }
                         )
+                        if (BuildConfig.IS_DEV) {
+                            var pause by remember(session) { mutableStateOf(session.pauseForControls) }
+                            SettingsAction(
+                                title = "Pausa vid visning av spelarkontroller",
+                                subtitle = "Pausa filmer och serier när du öppnar kontrollerna.",
+                                icon = Icons.Default.Pause,
+                                value = stringResource(if (pause) R.string.on else R.string.off),
+                                onClick = {
+                                    pause = !pause
+                                    session.pauseForControls = pause
+                                }
+                            )
+                        }
                         SettingsAction(
                             title = "Tunneluppspelning",
                             subtitle = "Låt kompatibel hårdvara synkronisera ljud och bild.",

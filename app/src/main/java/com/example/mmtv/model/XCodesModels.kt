@@ -90,6 +90,22 @@ data class Movie(
     @SerializedName("container_extension") val containerExtension: String?
 )
 
+// Decode optional provider metadata independently. Objects or arrays in optional
+// fields cannot invalidate otherwise identifiable series in the same response.
+private class SeriesAdapter : JsonDeserializer<Series> {
+    override fun deserialize(json: JsonElement, typeOfT: Type, context: JsonDeserializationContext): Series {
+        val row = json.takeIf { it.isJsonObject }?.asJsonObject
+        fun field(key: String) = row?.get(key)?.takeIf { it.isJsonPrimitive && !it.asJsonPrimitive.isBoolean }?.asString
+        val category = row?.get("category_id")
+        val malformedCategory = category != null && !category.isJsonNull && field("category_id") == null
+        return Series(field("num")?.toIntOrNull(), field("name"),
+            if (malformedCategory) 0 else field("series_id")?.toIntOrNull() ?: 0,
+            field("cover"), field("plot"), field("cast"), field("director"), field("genre"),
+            field("releaseDate"), field("last_modified"), field("rating"), field("category_id"))
+    }
+}
+
+@JsonAdapter(SeriesAdapter::class)
 data class Series(
     @SerializedName("num") val num: Int?,
     @SerializedName("name") val name: String?,
@@ -190,7 +206,8 @@ data class MediaSource(
     val favoriteDate: Long = 0L,
     val addedDate: Long = 0L,
     val tvArchive: Boolean? = null,
-    val tvArchiveDuration: Int? = null
+    val tvArchiveDuration: Int? = null,
+    val catalogTitle: String? = null
 )
 
 enum class MediaType {

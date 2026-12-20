@@ -332,6 +332,7 @@ fun EpgRow(
     onProgramFocused: (EpgListing) -> Unit
 ) {
     // All data är förberedd per kategori. Raden gör endast snabba minnesläsningar.
+    LaunchedEffect(channel.id) { viewModel.observeGuide(channel.id) }
     val epgList = viewModel.getCachedFullEpgForId(channel.id)
     val piconUrl = channel.icon
     val now = System.currentTimeMillis() / 1000

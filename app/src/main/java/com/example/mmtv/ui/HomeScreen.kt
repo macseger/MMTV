@@ -317,6 +317,7 @@ fun HomeScreen(
                             contentPadding = PaddingValues(horizontal = 32.dp, vertical = 4.dp)
                         ) {
                             itemsIndexed(homeLiveChannels, key = { _, item -> item.media.id }) { index, item ->
+                                LaunchedEffect(item.media.id) { viewModel.observeGuide(item.media.id) }
                                 val current = viewModel.getCachedCurrentEpgForId(item.media.id, currentTime) ?: item.currentProgram
                                 HomeLiveCard(
                                     channel = item.media,

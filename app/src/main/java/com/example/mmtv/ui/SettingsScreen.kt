@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -31,13 +32,16 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.mmtv.api.SessionManager
+import com.example.mmtv.api.ProviderAgent
+import com.example.mmtv.BuildConfig
 import com.example.mmtv.R
 import com.example.mmtv.model.MetadataSource
 
 private const val FIRST_SETTINGS_ACTION_ITEM_INDEX = 2
 
 @Composable
-fun SettingsScreen(
+internal fun SettingsScreen(
     username: String,
     host: String,
     autoPlayEnabled: Boolean,
@@ -58,7 +62,11 @@ fun SettingsScreen(
     appUpdateError: String?,
     onCheckForUpdate: () -> Unit,
     onStartUpdate: () -> Unit,
+    session: SessionManager,
+    onChangeServer: ChangeServer,
     onLogout: () -> Unit,
+    syncText: String,
+    onRetry: (() -> Unit)?,
     onRefreshLibrary: () -> Unit,
     onSelectSyncCategories: () -> Unit,
     onOpenTvFavorites: () -> Unit = {},
@@ -73,6 +81,26 @@ fun SettingsScreen(
     onToggleTunneling: (Boolean) -> Unit,
     onToggleTvMode: (Boolean) -> Unit
 ) {
+    var editingServer by remember { mutableStateOf(false) }
+    val serverFocus = remember { FocusRequester() }
+    val scope = rememberCoroutineScope()
+    if (editingServer) {
+        ServerAddressDialog(host, onChangeServer) {
+            editingServer = false
+            scope.launch {
+                withFrameNanos { }
+                if (isTvMode) serverFocus.requestFocus()
+            }
+        }
+    }
+    var editingAgent by remember { mutableStateOf(false) }
+    var agent by remember { mutableStateOf(session.userAgent()) }
+    if (editingAgent) {
+        AgentDialog(agent, { editingAgent = false }) {
+            session.saveUserAgent(it)
+            agent = session.userAgent()
+        }
+    }
     val configuration = LocalConfiguration.current
     val isTelevisionDevice =
         (configuration.uiMode and Configuration.UI_MODE_TYPE_MASK) == Configuration.UI_MODE_TYPE_TELEVISION
@@ -192,6 +220,16 @@ fun SettingsScreen(
                 )
             }
 
+            if (syncText.isNotBlank()) {
+                item {
+                    Column(Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
+                        Text("Synkstatus", color = MaterialTheme.colorScheme.primary)
+                        Text(syncText, color = Color.White)
+                        if (onRetry != null) Button(onClick = onRetry) { Text("Testa igen") }
+                    }
+                }
+            }
+
             item {
                 SettingsAction(
                     title = stringResource(R.string.sync_only_live),
@@ -307,7 +345,7 @@ fun SettingsScreen(
             item {
                 SettingsAction(
                     title = "Visa detaljerad videouppspelning",
-                    subtitle = "Visa alltid kvalitet, FPS och nätverkshastighet. Annars visas rutan i 5 sekunder vid start.",
+                    subtitle = "Visa alltid kvalitet, FPS och nätverkshastighet. Annars visas rutan i 8 sekunder när uppspelningen börjar.",
                     icon = Icons.Default.Info,
                     value = if (showPlaybackDetails) stringResource(R.string.on) else stringResource(R.string.off),
                     onClick = { onTogglePlaybackDetails(!showPlaybackDetails) }
@@ -353,6 +391,25 @@ fun SettingsScreen(
 
             item {
                 SettingsAction(
+                    title = "Byt serveradress",
+                    subtitle = host,
+                    modifier = Modifier.focusRequester(serverFocus),
+                    icon = Icons.Default.Dns,
+                    onClick = { editingServer = true }
+                )
+            }
+
+            item {
+                SettingsAction(
+                    title = "Avancerat – User-Agent",
+                    subtitle = agent,
+                    icon = Icons.Default.Settings,
+                    onClick = { editingAgent = true }
+                )
+            }
+
+            item {
+                SettingsAction(
                     title = stringResource(R.string.logout_user, username),
                     subtitle = stringResource(R.string.logout_sub, host),
                     icon = Icons.AutoMirrored.Filled.Logout,
@@ -379,6 +436,13 @@ fun SettingsScreen(
                     shape = RoundedCornerShape(12.dp)
                 ) {
                     Column(modifier = Modifier.padding(20.dp)) {
+                        Text(
+                            "MMTV ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
                         Text(
                             stringResource(R.string.about_text),
                             style = MaterialTheme.typography.bodyMedium,
@@ -553,4 +617,32 @@ fun SettingsAction(
             }
         }
     }
+}
+
+@Composable
+internal fun AgentDialog(initial: String, dismiss: () -> Unit, save: (String) -> Unit) {
+    var draft by remember { mutableStateOf(initial.takeUnless { it == ProviderAgent.default }.orEmpty()) }
+    AlertDialog(
+        onDismissRequest = { dismiss() },
+        title = { Text("User-Agent för detta konto") },
+        text = {
+            OutlinedTextField(
+                value = draft,
+                onValueChange = { draft = it },
+                singleLine = true,
+                isError = !ProviderAgent.valid(draft),
+                supportingText = {
+                    Text(if (ProviderAgent.valid(draft)) "Lämna tomt för standardvärdet ${ProviderAgent.default}"
+                        else "Använd högst 256 skrivbara ASCII-tecken")
+                }
+            )
+        },
+        confirmButton = {
+            Button(enabled = ProviderAgent.valid(draft), onClick = {
+                save(draft.trim())
+                dismiss()
+            }) { Text("Spara") }
+        },
+        dismissButton = { TextButton(onClick = { dismiss() }) { Text("Avbryt") } }
+    )
 }

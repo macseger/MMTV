@@ -1,6 +1,5 @@
 package com.example.mmtv.api
 
-import okhttp3.OkHttpClient
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
 import java.util.concurrent.TimeUnit
@@ -10,7 +9,7 @@ object TmdbClient {
 
     fun create(readToken: String): TmdbApi? {
         val token = readToken.trim().takeIf { it.isNotEmpty() } ?: return null
-        val httpClient = OkHttpClient.Builder()
+        val httpClient = TmdbNetwork.clientBuilder("api")
             .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(8, TimeUnit.SECONDS)
             .callTimeout(10, TimeUnit.SECONDS)

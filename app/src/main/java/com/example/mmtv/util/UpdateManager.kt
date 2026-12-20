@@ -5,6 +5,9 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
+import android.content.pm.Signature
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -61,6 +64,7 @@ class UpdateManager(private val context: Context) {
 
     private val appContext = context.applicationContext
     private val downloadManager = appContext.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+    private val pending = appContext.getSharedPreferences("mmtv_update", Context.MODE_PRIVATE)
     private var downloadId: Long = -1
     private var completionReceiver: BroadcastReceiver? = null
     private var receiverRegistered = false
@@ -168,7 +172,7 @@ class UpdateManager(private val context: Context) {
         expectedSize: Long = 0L,
         onResult: (UpdateInstallResult) -> Unit = {}
     ) {
-        if (downloadId != -1L) {
+        if (downloadId != -1L || pending.contains("id")) {
             onResult(UpdateInstallResult.Failed("En uppdatering laddas redan ner"))
             return
         }
@@ -199,35 +203,15 @@ class UpdateManager(private val context: Context) {
                 .setAllowedOverMetered(true)
                 .setAllowedOverRoaming(true)
 
-            val onComplete = object : BroadcastReceiver() {
-                override fun onReceive(receiverContext: Context, intent: Intent) {
-                    val id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1)
-                    if (id != downloadId) return
-
-                    unregisterCompletionReceiver()
-                    val result = completeDownload(id, updateFile, expectedSize)
-                    downloadId = -1L
-                    onResult(result)
-                }
-            }
-            completionReceiver = onComplete
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                appContext.registerReceiver(
-                    onComplete,
-                    IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
-                    Context.RECEIVER_EXPORTED
-                )
-            } else {
-                appContext.registerReceiver(
-                    onComplete,
-                    IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE)
-                )
-            }
-            receiverRegistered = true
+            watchDownload(updateFile, expectedSize, onResult)
             downloadId = downloadManager.enqueue(request)
+            check(pending.edit().putLong("id", downloadId).putLong("size", expectedSize).commit())
         } catch (e: Exception) {
             val failedId = downloadId
-            if (failedId != -1L) downloadManager.remove(failedId)
+            if (failedId != -1L) {
+                pending.edit().clear().apply()
+                runCatching { downloadManager.remove(failedId) }
+            }
             downloadId = -1L
             unregisterCompletionReceiver()
             Log.e("UpdateManager", "Could not start APK download", e)
@@ -235,13 +219,84 @@ class UpdateManager(private val context: Context) {
         }
     }
 
-    private fun completeDownload(id: Long, file: File, expectedSize: Long): UpdateInstallResult {
+    fun detach() = unregisterCompletionReceiver()
+
+    fun hasPendingDownload() = pending.contains("id")
+
+    fun restoreDownload(onResult: (UpdateInstallResult) -> Unit) {
+        if (receiverRegistered) return
+        downloadId = pending.getLong("id", -1L)
+        if (downloadId == -1L) return
+        val size = pending.getLong("size", 0L)
+        try {
+            val file = requireNotNull(appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS))
+                .resolve("mmtv_update.apk")
+            // Subscribe before querying so completion during startup cannot be missed.
+            watchDownload(file, size, onResult)
+            inspectDownload(file, size, onResult)
+        } catch (_: Exception) {
+            detach()
+            onResult(UpdateInstallResult.Failed("Kunde inte återuppta uppdateringen"))
+        }
+    }
+
+    private fun watchDownload(
+        updateFile: File, expectedSize: Long, onResult: (UpdateInstallResult) -> Unit
+    ) {
+        val onComplete = object : BroadcastReceiver() {
+            override fun onReceive(receiverContext: Context, intent: Intent) {
+                val id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1)
+                if (id != downloadId) return
+
+                inspectDownload(updateFile, expectedSize, onResult)
+            }
+        }
+        completionReceiver = onComplete
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            appContext.registerReceiver(
+                onComplete,
+                IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
+                Context.RECEIVER_EXPORTED
+            )
+        } else {
+            appContext.registerReceiver(
+                onComplete,
+                IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE)
+            )
+        }
+        receiverRegistered = true
+    }
+
+    private fun inspectDownload(file: File, size: Long, onResult: (UpdateInstallResult) -> Unit) {
+        val id = downloadId
+        if (id == -1L || pending.getLong("id", -1L) != id) return
+        val result = completeDownload(id, file, size) ?: return
+        detach()
+        downloadId = -1L
+        if (result != UpdateInstallResult.PermissionRequired) pending.edit().clear().apply()
+        onResult(result)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun currentSigners(info: PackageInfo): Set<Signature> {
+        val signers = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            info.signingInfo?.apkContentsSigners
+        } else {
+            info.signatures
+        }
+        return signers?.toSet().orEmpty()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun completeDownload(id: Long, file: File, expectedSize: Long): UpdateInstallResult? {
         try {
             downloadManager.query(DownloadManager.Query().setFilterById(id)).use { cursor ->
                 if (cursor == null || !cursor.moveToFirst()) {
                     return UpdateInstallResult.Failed("Nedladdningen kunde inte hittas")
                 }
                 val status = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
+                if (status == DownloadManager.STATUS_RUNNING || status == DownloadManager.STATUS_PAUSED ||
+                    status == DownloadManager.STATUS_PENDING) return null
                 if (status != DownloadManager.STATUS_SUCCESSFUL) {
                     val reason = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON))
                     return UpdateInstallResult.Failed("Nedladdningen misslyckades (kod $reason)")
@@ -255,18 +310,42 @@ class UpdateManager(private val context: Context) {
                 return UpdateInstallResult.Failed("Den nedladdade uppdateringen är ofullständig")
             }
 
-            val archiveInfo = appContext.packageManager.getPackageArchiveInfo(file.absolutePath, 0)
-                ?: return UpdateInstallResult.Failed("Den nedladdade filen är inte en giltig APK")
-            if (archiveInfo.packageName != appContext.packageName) {
-                return UpdateInstallResult.Failed("Uppdateringen tillhör inte MMTV")
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                PackageManager.GET_SIGNING_CERTIFICATES
+            } else {
+                PackageManager.GET_SIGNATURES
             }
-            val installedInfo = appContext.packageManager.getPackageInfo(appContext.packageName, 0)
+            val verificationFailed = UpdateInstallResult.Failed(
+                "Signaturen kunde inte verifieras. Uppdateringen har stoppats."
+            )
+            val archiveInfo: PackageInfo
+            val installedInfo: PackageInfo
+            try {
+                val manager = appContext.packageManager
+                archiveInfo = manager.getPackageArchiveInfo(file.absolutePath, flags)
+                    ?: return verificationFailed
+                if (archiveInfo.packageName != appContext.packageName) {
+                    return UpdateInstallResult.Failed("Uppdateringen tillhör inte MMTV")
+                }
+                installedInfo = manager.getPackageInfo(appContext.packageName, flags)
+                val installed = currentSigners(installedInfo)
+                val downloaded = currentSigners(archiveInfo)
+                if (installed.isEmpty() || downloaded.isEmpty()) return verificationFailed
+                if (installed != downloaded) {
+                    return UpdateInstallResult.Failed(
+                        "Uppdateringen har ett annat signeringscertifikat än installerade MMTV. Installationen har stoppats."
+                    )
+                }
+            } catch (_: Exception) {
+                return verificationFailed
+            }
             if (PackageInfoCompat.getLongVersionCode(archiveInfo) <=
                 PackageInfoCompat.getLongVersionCode(installedInfo)
             ) {
                 return UpdateInstallResult.Failed("Uppdateringen har ingen nyare version")
             }
 
+            if (!canRequestPackageInstalls()) return UpdateInstallResult.PermissionRequired
             val uri = FileProvider.getUriForFile(
                 appContext,
                 "${appContext.packageName}.fileprovider",

@@ -93,6 +93,7 @@ private data class TimelineMarkerUi(
 
 @Composable
 fun FavoriteEpgTimeline(
+    observeGuide: suspend (Int) -> Unit,
     state: FavoriteTimelineState,
     onChannelSelected: (MediaSource) -> Unit,
     onDismiss: () -> Unit,
@@ -140,6 +141,7 @@ fun FavoriteEpgTimeline(
                 } else {
                     key(state.cacheKey) {
                         FavoriteTimelineReady(
+                            observeGuide = observeGuide,
                             rows = state.rows,
                             windowStartTimestamp = state.windowStartTimestamp,
                             windowEndTimestamp = state.windowEndTimestamp,
@@ -156,6 +158,7 @@ fun FavoriteEpgTimeline(
 
 @Composable
 private fun FavoriteTimelineReady(
+    observeGuide: suspend (Int) -> Unit,
     rows: List<FavoriteTimelineRow>,
     windowStartTimestamp: Long,
     windowEndTimestamp: Long,
@@ -336,6 +339,7 @@ private fun FavoriteTimelineReady(
                     key = { _, row -> row.source.channel.id },
                     contentType = { _, _ -> "favorite_timeline_channel" }
                 ) { rowIndex, row ->
+                    LaunchedEffect(row.source.channel.id) { observeGuide(row.source.channel.id) }
                     FavoriteTimelineChannelRow(
                         index = rowIndex,
                         row = row,

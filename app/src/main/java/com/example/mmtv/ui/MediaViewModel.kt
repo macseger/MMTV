@@ -4,23 +4,35 @@ import androidx.compose.runtime.*
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.mmtv.api.SessionManager
+import com.example.mmtv.player.PlaybackTraffic
 import com.example.mmtv.BuildConfig
 import com.example.mmtv.model.*
+import com.example.mmtv.api.ApiClient
+import com.example.mmtv.api.ProviderTraffic
+import com.example.mmtv.api.ProviderStop
 import com.example.mmtv.repository.MediaRepository
+import com.example.mmtv.repository.guardedSync
+import com.example.mmtv.repository.resumableSync
+import com.example.mmtv.repository.ImportIssue
+import com.example.mmtv.repository.RefreshResult
 import com.example.mmtv.repository.TmdbEnrichmentCoordinator
 import com.example.mmtv.repository.TmdbLookupRequest
 import com.example.mmtv.repository.TmdbMetadataRepository
+import com.example.mmtv.repository.DiscoveryRefreshStatus
+import com.example.mmtv.repository.SyncActivity
+import com.example.mmtv.repository.SyncActivity.Status
+import com.example.mmtv.api.TmdbNetwork
 import com.example.mmtv.util.StartupDiagnostics
 import com.example.mmtv.util.OverlayDiagnostics
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import java.io.IOException
 
 import com.example.mmtv.database.MediaDatabase
 import com.example.mmtv.database.MediaEntity
@@ -33,9 +45,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import androidx.palette.graphics.Palette
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import java.net.URL
+import android.graphics.drawable.BitmapDrawable
+import coil.imageLoader
+import coil.request.ImageRequest
 import java.util.concurrent.ConcurrentHashMap
 import com.example.mmtv.ui.theme.AccentColor
 import androidx.compose.ui.graphics.Color
@@ -96,7 +108,7 @@ data class InitialLivePlaybackSelection(
 )
 
 class MediaViewModel(
-    private var _repository: MediaRepository, 
+    private val _repository: MediaRepository,
     private val sessionManager: SessionManager, 
     private val database: MediaDatabase,
     private val context: android.content.Context,
@@ -107,7 +119,6 @@ class MediaViewModel(
         const val SEARCH_RESULTS_PER_TYPE = 100
         const val FAVORITE_TIMELINE_BUCKET_SECONDS = 30 * 60L
         const val FAVORITE_TIMELINE_WINDOW_SECONDS = 4 * 60 * 60L
-        const val LIVE_CATALOG_FRESHNESS_MS = 60 * 60 * 1000L
 
     }
 
@@ -131,8 +142,59 @@ class MediaViewModel(
         sessionManager.setTvMode(enabled)
     }
 
+    private var playerAgent: String? = null
+    private var streamOwner by mutableStateOf<PlaybackTraffic?>(null)
+
+    internal fun ownsPlayback(owner: PlaybackTraffic) = streamOwner === owner
+
+    private var activePositionKey: String? = null
+
+    private fun saveActivePosition() {
+        val key = activePositionKey ?: return
+        activePositionKey = null
+        val player = exoPlayer ?: return
+        if (!sessionManager.isCurrent() || player.currentMediaItem == null) return
+        val position = player.currentPosition
+        val duration = player.duration
+        val unknown = androidx.media3.common.C.TIME_UNSET
+        if (position > 10_000 && (duration == unknown || position < duration - 5_000)) {
+            sessionManager.savePlaybackPosition(key, position, duration)
+        } else if (duration != unknown && position >= duration - 5_000) {
+            sessionManager.clearPlaybackPosition(key)
+        }
+    }
+
+    internal fun beginPlayback(owner: PlaybackTraffic) {
+        if (!sessionManager.isCurrent()) return
+        saveActivePosition()
+        streamOwner?.stop()
+        streamOwner = owner
+        ProviderTraffic.begin(owner)
+        sessionManager.interruptSyncForPlayback()
+        exoPlayer?.stop()
+        exoPlayer?.clearMediaItems()
+    }
+
+    internal fun preparePlayback(owner: PlaybackTraffic, item: MediaItem, key: String?) {
+        if (!ownsPlayback(owner)) return
+        exoPlayer?.setMediaSource(playerFactory.source(item, owner))
+        activePositionKey = key
+    }
+
+    internal fun endPlayback(owner: PlaybackTraffic) {
+        if (ownsPlayback(owner)) stopAndResetPlayer()
+    }
+
+    fun allowFallback(error: Throwable): Boolean {
+        val host = sessionManager.getLogin()?.first ?: return false
+        return ProviderStop.from(error) == null && !ProviderTraffic.limited(host)
+    }
+
     fun getOrInitializePlayer(isLive: Boolean): ExoPlayer {
-        if (exoPlayer == null || playerUsesLiveProfile != isLive) {
+        val agent = sessionManager.userAgent()
+        if (exoPlayer == null || playerUsesLiveProfile != isLive || playerAgent != agent) {
+            stopAndResetPlayer()
+            playerAgent = agent
             // LoadControl kan inte ändras i efterhand. Byt därför bara spelare när
             // användaren går mellan live-TV och VOD, aldrig vid vanligt kanalbyte.
             exoPlayer?.release()
@@ -153,11 +215,18 @@ class MediaViewModel(
     }
 
     fun stopAndResetPlayer() {
+        saveActivePosition()
+        streamOwner?.stop()
+        streamOwner?.let(ProviderTraffic::end)
+        streamOwner = null
+        themeColorJob?.cancel()
         exoPlayer?.stop()
         exoPlayer?.clearMediaItems()
     }
 
     override fun onCleared() {
+        stopAndResetPlayer()
+        updateManager.detach()
         super.onCleared()
         exoPlayer?.release()
         exoPlayer = null
@@ -166,7 +235,7 @@ class MediaViewModel(
 
     val repository: MediaRepository get() = _repository
 
-    var uiState by mutableStateOf(MediaUiState(history = sessionManager.getHistory().filter { it.categoryId in sessionManager.getSyncCategories(it.type) }))
+    var uiState by mutableStateOf(MediaUiState())
         private set
 
     var syncCategoryOptions by mutableStateOf<Map<MediaType, List<GroupedMedia>>>(emptyMap())
@@ -188,15 +257,17 @@ class MediaViewModel(
 
     suspend fun getAllLiveChannelsForFavorites(): List<MediaSource> = withContext(Dispatchers.IO) {
         mediaDao.getMediaByType(MediaType.LIVE)
-            .filter { it.categoryId in sessionManager.getSyncCategories(MediaType.LIVE) }
+            .filter { it.identity().usable() && it.categoryId in sessionManager.getSyncCategories(MediaType.LIVE) }
             .map { it.toMediaSource() }
     }
 
-    fun saveLiveFavorites(orderedIds: List<Int>) {
+    fun saveLiveFavorites(channels: List<MediaSource>, orderedIds: List<Int>) {
         viewModelScope.launch(Dispatchers.IO) {
-            mediaDao.updateLiveFavorites(orderedIds)
+            if (!sessionManager.isCurrent()) return@launch
+            val visible = channels.associate { it.id to it.identity() }
+            mediaDao.updateLiveFavorites(visible.values.toSet(), orderedIds.map(visible::getValue))
             val updatedFavs = mediaDao.getFavorites()
-                .filter { it.isFavorite || it.categoryId in sessionManager.getSyncCategories(it.type) }
+                .filter { it.categoryId in sessionManager.getSyncCategories(it.type) }
                 .map { it.toMediaSource() }
 
             withContext(Dispatchers.Main) {
@@ -243,27 +314,25 @@ class MediaViewModel(
     fun openSyncSelection() {
         if (isFetching || isUpdatingBackground || isLoadingSyncCategories) return
         showSyncSelection = true
-        isLoadingSyncCategories = true
         syncSelectionError = null
-        viewModelScope.launch {
+        launchSync(picker = true) {
             try {
-                val login = sessionManager.getLogin() ?: return@launch
-                syncCategoryOptions = loadSyncCategoryOptions(login.second, login.third, true)
+                val login = sessionManager.getLogin() ?: return@launchSync
+                syncCategoryOptions = loadSyncCategoryOptions(login.second, login.third)
             } catch (e: Exception) {
-                syncSelectionError = "Kunde inte hämta kategorier. Försök igen."
-            } finally { isLoadingSyncCategories = false }
+                currentCoroutineContext().ensureActive()
+                if (e is kotlinx.coroutines.CancellationException && e !is kotlinx.coroutines.TimeoutCancellationException) throw e
+                syncSelectionError = catalogError(e)
+            }
         }
     }
 
-    private suspend fun loadSyncCategoryOptions(
-        user: String,
-        pass: String,
-        forceRefresh: Boolean,
-        skipLive: Boolean = false
-    ): Map<MediaType, List<GroupedMedia>> =
+    private suspend fun loadSyncCategoryOptions(user: String, pass: String) =
         loadCategoryCatalog { type ->
-            if (skipLive && type == MediaType.LIVE) emptyList()
-            else _repository.getJustCategories(type, user, pass, forceRefresh, true)
+            val options = _repository.getJustCategories(type, user, pass, includeUnselected = true)
+            val ids = options.mapNotNull { it.categoryId }.toSet()
+            check(ids.containsAll(sessionManager.getSyncCategories(type)))
+            options
         }
 
     fun dismissStartupError() { startupError = null }
@@ -273,7 +342,9 @@ class MediaViewModel(
     fun saveSyncSelection(selection: Map<MediaType, Set<String>>) {
         if (isLoadingSyncCategories || syncSelectionError != null || selection.values.all { it.isEmpty() }) return
         val availableSelection = MediaType.entries.associateWith { type ->
-            selection[type].orEmpty().intersect(syncCategoryOptions[type].orEmpty().mapNotNull { it.categoryId }.toSet())
+            val options = syncCategoryOptions[type].orEmpty()
+            if (options.isEmpty()) sessionManager.getSyncCategories(type)
+            else selection[type].orEmpty().intersect(options.mapNotNull { it.categoryId }.toSet())
         }
         if (availableSelection.values.all { it.isEmpty() }) return
         sessionManager.saveSyncSelection(availableSelection)
@@ -289,7 +360,7 @@ class MediaViewModel(
         lastSeriesCategoryKey = VodCategoryKey.All
         vodMetadataIndexes.clear()
         vodMetadataIndexFingerprints.clear()
-        uiState = MediaUiState(history = sessionManager.getHistory().filter { it.categoryId in sessionManager.getSyncCategories(it.type) })
+        uiState = MediaUiState()
         refreshDataManually()
     }
 
@@ -297,7 +368,7 @@ class MediaViewModel(
         private set
 
     private var isFetching = false
-    private var lastLoadedSeriesId: Int? = null
+    private var lastLoadedSeries: ContentIdentity? = null
     private var seriesDetailsRequestId = 0
     private var movieDetailsRequestId = 0
     private var movieDetailsJob: Job? = null
@@ -313,8 +384,6 @@ class MediaViewModel(
     val archiveEpgData = mutableStateMapOf<Int, List<EpgListing>>()
     private val archiveEpgLoading = mutableStateMapOf<Int, Boolean>()
     private val fetchingArchiveEpgIds = ConcurrentHashMap.newKeySet<Int>()
-    private val fetchingEpgIds = ConcurrentHashMap.newKeySet<Int>()
-    private val fetchingFullEpgIds = ConcurrentHashMap.newKeySet<String>()
     private val prefetchingCategoryIds = ConcurrentHashMap.newKeySet<String>()
     private val preparedEpgCategoryIds = ConcurrentHashMap.newKeySet<String>()
     private val loadedFullEpgIds = ConcurrentHashMap.newKeySet<String>()
@@ -325,7 +394,6 @@ class MediaViewModel(
         private set
     
     // Cache för nuvarande program och ikoner
-    private val currentEpgCache = mutableMapOf<String, EpgListing?>()
     private val piconCache = mutableMapOf<String, String?>()
     val channelToEpgMap = mutableStateMapOf<Int, String>()
 
@@ -366,20 +434,12 @@ class MediaViewModel(
 
         themeColorJob = viewModelScope.launch(Dispatchers.IO) {
             try {
-                val connection = URL(iconUrl).openConnection()
-                connection.connectTimeout = 3000
-                connection.readTimeout = 3000
-                val bitmap = connection.getInputStream().use { BitmapFactory.decodeStream(it) }
+                val request = ImageRequest.Builder(context).data(iconUrl)
+                    .size(128).allowHardware(false).build()
+                val bitmap = (context.imageLoader.execute(request).drawable as? BitmapDrawable)?.bitmap
                     ?: return@launch
-                try {
-                    val palette = Palette.from(bitmap).generate()
-                    val colorInt = palette.getVibrantColor(palette.getDominantColor(AccentColor.toArgb()))
-                    withContext(Dispatchers.Main) {
-                        currentThemeColor = Color(colorInt)
-                    }
-                } finally {
-                    bitmap.recycle()
-                }
+                val color = Palette.from(bitmap).generate().getVibrantColor(AccentColor.toArgb())
+                withContext(Dispatchers.Main) { currentThemeColor = Color(color) }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -730,7 +790,7 @@ class MediaViewModel(
 
             val orderedIds = buildList {
                 history.asSequence()
-                    .filter { it.type == MediaType.LIVE && it.id > 0 }
+                    .filter { it.type == MediaType.LIVE && canonical[it.id]?.identity() == it.identity() }
                     .map { it.id }
                     .distinct()
                     .forEach { id -> if (canonical.containsKey(id)) add(id) }
@@ -770,7 +830,7 @@ class MediaViewModel(
 
             val canonicalById = allChannels.associateBy { it.id }
             val latestHistoryChannel = history.asSequence()
-                .filter { it.type == MediaType.LIVE && it.id > 0 }
+                .filter { it.type == MediaType.LIVE && canonicalById[it.id]?.identity() == it.identity() }
                 .map { it.id }
                 .distinct()
                 .mapNotNull(canonicalById::get)
@@ -787,47 +847,46 @@ class MediaViewModel(
             InitialLivePlaybackSelection(initialChannel, fallbackChannel, allChannels)
         }
 
-    fun updateRepository(newRepository: MediaRepository) {
-        this._repository = newRepository
-    }
+    private var loggingIn = false
 
-    suspend fun login(h: String, u: String, p: String): Boolean {
+    suspend fun login(h: String, u: String, p: String, agent: String?): Boolean {
+        if (loggingIn) return false
         loginError = null
-        val host = h.trim()
+        val host = ApiClient.normalizeHost(h)
         val user = u.trim()
         val pass = p.trim()
+        if (host == null || user.isEmpty() || pass.isEmpty()) {
+            loginError = "Ange en giltig serveradress, användarnamn och lösenord"
+            return false
+        }
+        loggingIn = true
         return try {
-            val response = _repository.api.login(user, pass)
-            val userInfo = response.userInfo
-            val statusStr = userInfo?.status?.trim()
-            val authStr = userInfo?.auth?.toString()?.trim()
-
-            val isAuthOk = authStr == "1" || authStr == "1.0" || authStr?.equals("true", ignoreCase = true) == true
-            val isStatusActive = statusStr?.equals("Active", ignoreCase = true) == true || statusStr == "1"
-            val isNotBlocked = statusStr?.equals("Banned", ignoreCase = true) != true 
-                    && statusStr?.equals("Disabled", ignoreCase = true) != true
-                    && statusStr?.equals("Expired", ignoreCase = true) != true
-
-            val success = (isAuthOk || isStatusActive || userInfo != null) && isNotBlocked
-            if (success) {
-                sessionManager.saveLogin(host, user, pass)
-            } else {
-                loginError = if (statusStr?.equals("Expired", ignoreCase = true) == true) {
-                    "Konto har gått ut"
-                } else if (statusStr?.equals("Banned", ignoreCase = true) == true || statusStr?.equals("Disabled", ignoreCase = true) == true) {
-                    "Konto är avstängt"
-                } else {
-                    "Ogiltiga inloggningsuppgifter eller konto inte aktivt"
-                }
+            val id = SessionManager.fingerprint(host, user)
+            val api = ApiClient.getClient(host, id, agent?.ifBlank { com.example.mmtv.api.ProviderAgent.default }
+                ?: sessionManager.userAgent(id), login = true)
+            val info = api.login(user, pass).userInfo
+            loginError = ApiClient.accountError(info)
+            if (loginError == null) sessionManager.saveLogin(host, user, pass, agent)
+            loginError == null
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: ProviderStop) {
+            loginError = when (e.status) {
+                401, 403 -> "Leverantören nekade åtkomst."
+                429, 503 -> "Leverantören begränsar anropen. Försök igen senare."
+                else -> "Servern kunde inte slutföra inloggningen."
             }
-            success
-        } catch (e: Exception) {
-            loginError = "Anslutningsfel: ${e.message ?: "Kunde inte ansluta till servern"}"
             false
+        } catch (_: Exception) {
+            loginError = "Kunde inte logga in. Kontrollera serveradressen och anslutningen."
+            false
+        } finally {
+            loggingIn = false
         }
     }
 
     fun logout() {
+        stopAndResetPlayer()
         sessionManager.logout()
         startupError = null
         showSyncSelection = false
@@ -869,10 +928,19 @@ class MediaViewModel(
             }
         }
 
+    private suspend fun visibleHistory(): List<MediaSource> = withContext(Dispatchers.IO) {
+        sessionManager.getHistory().mapNotNull { saved ->
+            if (saved.categoryId !in sessionManager.getSyncCategories(saved.type)) return@mapNotNull null
+            val row = mediaDao.getMediaById(saved.id, saved.type) ?: return@mapNotNull null
+            if (row.identity() != saved.identity()) return@mapNotNull null
+            row.toMediaSource().copy(title = saved.title, catalogTitle = row.title)
+        }
+    }
+
     private suspend fun publishStartupCatalog(catalog: Map<MediaType, List<GroupedMedia>>) {
         val selection = MediaType.entries.associateWith(sessionManager::getSyncCategories)
         val allFavs = withContext(Dispatchers.IO) { mediaDao.getFavorites() }
-        val history = sessionManager.getHistory()
+        val history = visibleHistory()
 
         fun groups(type: MediaType, previous: List<GroupedMedia>): List<GroupedMedia> {
             val categories = catalog[type].orEmpty().filter { it.categoryId in selection.getValue(type) }
@@ -881,7 +949,7 @@ class MediaViewModel(
                 categories
             )
             val favorites = allFavs.filter {
-                it.type == type && (it.isFavorite || it.categoryId in selection.getValue(type))
+                it.type == type && it.categoryId in selection.getValue(type)
             }.map { it.toMediaSource() }.let { items ->
                 if (type == MediaType.LIVE) items.sortedBy { it.favoriteDate } else items
             }
@@ -890,7 +958,7 @@ class MediaViewModel(
                     previous.firstOrNull { it.categoryId == "ALL_CHANNELS" }?.items.orEmpty(), "ALL_CHANNELS")
             } else {
                 GroupedMedia("🕒 HISTORIK",
-                    history.filter { it.type == type && (it.isFavorite || it.categoryId in selection.getValue(type)) },
+                    history.filter { it.type == type && it.categoryId in selection.getValue(type) },
                     "HISTORY")
             }
             return listOf(first, GroupedMedia("⭐ FAVORITER", favorites, "FAVORITES")) + retained
@@ -914,7 +982,7 @@ class MediaViewModel(
         val liveDefault = live.indexOfFirst { it.categoryId == "FAVORITES" && it.items.isNotEmpty() }
             .takeIf { it >= 0 } ?: if (live.size > 2) 2 else 0
         uiState = oldState.copy(
-            liveCategories = live, movieCategories = movies, seriesCategories = series,
+            history = history, liveCategories = live, movieCategories = movies, seriesCategories = series,
             ppvCategories = ppv
         )
         lastLiveCategoryIndex = restoredIndex(oldState.liveCategories, lastLiveCategoryIndex, live, liveDefault)
@@ -984,20 +1052,76 @@ class MediaViewModel(
         }
     }
 
+    val catalogStatus = database.catalogProgress.state
+    private var syncCount = 0
+    private var started = false
+
+    fun startCatalog(user: String, pass: String, freshStart: Boolean) {
+        if (started) return
+        started = true
+        fetchData(user, pass, diagnosticTrigger = if (freshStart) "process_startup" else "restore")
+    }
+
+    private fun RefreshResult.requireComplete() {
+        if (isCompleteSuccess) return
+        if (ImportIssue.TRANSPORT in issues) throw java.io.IOException()
+        if (ImportIssue.METADATA in issues) throw com.example.mmtv.repository.CatalogMetadataError()
+        error("Catalog storage failed")
+    }
+
+    private fun launchSync(
+        context: kotlin.coroutines.CoroutineContext = kotlin.coroutines.EmptyCoroutineContext,
+        picker: Boolean = false,
+        startup: Boolean = false,
+        catalog: Boolean = startup,
+        block: suspend (Boolean) -> Unit
+    ) = viewModelScope.launch(context, start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+        if (picker) isLoadingSyncCategories = true
+        if (startup) isFetching = true
+        syncCount++
+        isUpdatingBackground = true
+        try {
+            guardedSync(database.syncMutex, sessionManager::isCurrent, {
+                if (picker) isLoadingSyncCategories = false
+                if (startup) {
+                    isFetching = false
+                    uiState = uiState.copy(isLoading = false)
+                }
+                syncCount--
+                isUpdatingBackground = syncCount > 0
+            }) {
+                if (catalog) {
+                    val host = sessionManager.getLogin()?.first ?: return@guardedSync
+                    resumableSync(sessionManager::isCurrent, ProviderTraffic::playing,
+                        { ProviderTraffic.cooldown(host) }, sessionManager::trackSync, block)
+                } else {
+                    while (ProviderTraffic.playing()) delay(250)
+                    sessionManager.trackSync()
+                    if (ProviderTraffic.playing()) throw SessionManager.PlaybackPriority()
+                    currentCoroutineContext().ensureActive()
+                    block(false)
+                }
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            if (picker) showSyncSelection = false
+            if (sessionManager.isCurrent() && syncCount == 0) showStatusMessage(null)
+            throw e
+        } catch (e: Exception) {
+            if (sessionManager.isCurrent()) showStatusMessage(catalogError(e))
+        }
+    }
+
     fun fetchData(user: String, pass: String, forceRefresh: Boolean = false, onComplete: ((Boolean) -> Unit)? = null, diagnosticTrigger: String = "fetchData") {
         if (isFetching) {
             StartupDiagnostics.event("startup_skip", "reason=already_fetching trigger=$diagnosticTrigger force=$forceRefresh")
             return
         }
-        isFetching = true
         startupError = null
-        isUpdatingBackground = true
 
-        viewModelScope.launch(StartupDiagnostics.Trigger("foreground:$diagnosticTrigger")) {
+        launchSync(StartupDiagnostics.Trigger("foreground:$diagnosticTrigger"), startup = true) { resuming ->
             val diagnosticSpan = StartupDiagnostics.start("foreground_startup", "force=$forceRefresh pending=${sessionManager.isSyncSelectionPending()}")
             var diagnosticOutcome = "returned"
             var contentAvailable = false
-            var cachedOwnedCatalog = false
             var completionReported = false
             fun reportReady(success: Boolean) {
                 if (!completionReported) {
@@ -1013,7 +1137,8 @@ class MediaViewModel(
                 val hasSyncSelection = sessionManager.hasSyncSelection()
                 val localCatalog = if (hasSyncSelection) loadSelectedRoomCatalog() else emptyMap()
                 val roomCatalogUsable = localCatalog.values.any { it.isNotEmpty() }
-                val catalogOwnerMatches = hasSyncSelection && sessionManager.isCatalogOwnedByCurrentAccount()
+                val catalogOwnerMatches = hasSyncSelection && (sessionManager.isCatalogOwnedByCurrentAccount() ||
+                    MediaType.entries.any { mediaDao.checkpoints(it).isNotEmpty() })
                 StartupDiagnostics.event(
                     "cached_ready_gate",
                     "syncSelection=$hasSyncSelection roomUsable=$roomCatalogUsable " +
@@ -1023,7 +1148,6 @@ class MediaViewModel(
                     publishStartupCatalog(localCatalog)
                     loadStartupItems()
                     contentAvailable = true
-                    cachedOwnedCatalog = true
                     if (!forceRefresh && !sessionManager.isSyncSelectionPending()) {
                         // Cached returning users are ready once the Room-backed catalog and
                         // initial visible items are published. Network and maintenance work
@@ -1036,72 +1160,60 @@ class MediaViewModel(
                     }
                 }
 
-                showStatusMessage("Hämtar kategorier...")
-                syncCategoryOptions = StartupDiagnostics.timed("category_catalog", "force=$forceRefresh") {
-                    loadSyncCategoryOptions(
-                        user,
-                        pass,
-                        forceRefresh,
-                        skipLive = cachedOwnedCatalog && !forceRefresh
-                    )
+                // Existing selections are rendered from Room. Only the picker needs all categories.
+                syncCategoryOptions = if (hasSyncSelection) localCatalog else {
+                    showStatusMessage("Hämtar kategorier...")
+                    loadSyncCategoryOptions(user, pass)
                 }
-                if (syncCategoryOptions.values.all { it.isEmpty() } && !contentAvailable) {
+                if (!hasSyncSelection && syncCategoryOptions.values.all { it.isEmpty() }) {
                     startupError = "Kunde inte hämta några kategorier från servern. Kontrollera server-URL och anslutningen."
                     showStatusMessage(null)
                     reportReady(false)
-                    return@launch
+                    return@launchSync
                 }
                 if (!sessionManager.hasSyncSelection()) {
                     showSyncSelection = true
                     showStatusMessage(null)
                     reportReady(true)
-                    return@launch
+                    return@launchSync
                 }
 
-                // Empty/failed sections retain their local categories and loaded items.
-                var displayCatalog = syncCategoryOptions
-                publishStartupCatalog(displayCatalog)
-                loadStartupItems()
-                contentAvailable = true
+                // Explicit refresh bypasses cache. Saving a selection reuses the picker response.
 
-                val needsLibrarySync = forceRefresh || sessionManager.isSyncSelectionPending()
+                val manual = forceRefresh && !resuming && !sessionManager.isSyncSelectionPending()
+                if (diagnosticTrigger == "process_startup" && !resuming &&
+                    !sessionManager.isSyncSelectionPending() && sessionManager.getSyncCategories(MediaType.LIVE).isNotEmpty() &&
+                    !_repository.needsSync(MediaType.LIVE)) {
+                    sessionManager.requestRefresh(listOf(MediaType.LIVE))
+                }
+                val needsLibrarySync = manual || _repository.needsLibrarySync()
                 StartupDiagnostics.event("library_decision", "sync=$needsLibrarySync force=$forceRefresh pending=${sessionManager.isSyncSelectionPending()}")
                 if (needsLibrarySync) {
                     showStatusMessage("Synkar valda kategorier...")
-                    val libraryResult = _repository.syncLibrary(user, pass)
+                    val libraryResult = try {
+                        _repository.syncLibrary(user, pass, manual, retryOnly = diagnosticTrigger == "retry")
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        val partial = loadSelectedRoomCatalog()
+                        if (partial.values.any { it.isNotEmpty() }) {
+                            contentAvailable = true
+                            publishStartupCatalog(partial)
+                            loadStartupItems(reload = true)
+                        }
+                        throw e
+                    }
                     // Room is authoritative after the import. Publish its category
                     // snapshot before loading items so first-login UI sees every group.
-                    displayCatalog = loadSelectedRoomCatalog()
+                    val displayCatalog = loadSelectedRoomCatalog()
+                    contentAvailable = displayCatalog.values.any { it.isNotEmpty() }
+                    if (!contentAvailable) libraryResult.requireComplete()
                     publishStartupCatalog(displayCatalog)
-                    // Newly synchronized channels become usable before picons and EPG finish.
                     loadStartupItems(reload = true)
-                    if (libraryResult.isCompleteSuccess) scheduleCachedLiveLookupRebuild()
-                }
-
-                val liveRefreshTimestamp = sessionManager.getLastSuccessfulLiveRefresh()
-                val liveRefreshStale =
-                    liveRefreshTimestamp <= 0L ||
-                    System.currentTimeMillis() - liveRefreshTimestamp >= LIVE_CATALOG_FRESHNESS_MS
-                val needsQuietLiveRefresh = cachedOwnedCatalog &&
-                    !forceRefresh &&
-                    !needsLibrarySync &&
-                    liveRefreshStale
-                if (needsQuietLiveRefresh) {
-                    StartupDiagnostics.event("live_catalog_stale", "last_successful_ms=$liveRefreshTimestamp")
-                    StartupDiagnostics.event("live_catalog_quiet_sync_start")
-                    val liveResult = _repository.syncLiveChannels(user, pass)
-                    StartupDiagnostics.event(
-                        "live_catalog_quiet_sync_result",
-                        "status=${liveResult.status} successful=${liveResult.successfulUnits} failed=${liveResult.failedUnits}"
-                    )
-                    if (liveResult.isCompleteSuccess) {
-                        // Room is authoritative only after a complete Live replacement.
-                        displayCatalog = loadSelectedRoomCatalog()
-                        publishStartupCatalog(displayCatalog)
-                        loadStartupItems(reload = true)
-                        StartupDiagnostics.event("live_catalog_room_published", "status=SUCCESS")
-                        scheduleCachedLiveLookupRebuild()
-                    }
+                    libraryResult.requireComplete()
+                    scheduleCachedLiveLookupRebuild()
+                    uiState = uiState.copy(isLoading = false)
+                    reportReady(true)
                 }
 
                 // Local picons are prepared only after cached READY; this keeps the fast path unchanged.
@@ -1109,14 +1221,8 @@ class MediaViewModel(
                     rematchExisting = sessionManager.getUseLocalPicons()
                 )
                 invalidateFavoriteTimeline()
-                _repository.fetchAndStoreEpg(user, pass, forceRefresh)
-                invalidateFavoriteTimeline(epgChanged = true)
                 if (needsLibrarySync) _repository.resolveLiveIcons()
 
-                fullEpgData.clear()
-                preparedEpgCategoryIds.clear()
-                loadedFullEpgIds.clear()
-                currentEpgCache.clear()
                 if (needsLibrarySync || iconsChanged) {
                     // Refresh displayed data after icon changes without discarding other loaded lists.
                     val loadedLiveIds = (uiState.liveCategories + uiState.ppvCategories)
@@ -1124,7 +1230,6 @@ class MediaViewModel(
                     for (id in loadedLiveIds) {
                         loadCategoryItems(MediaType.LIVE, id, prefetchEpg = false)
                     }
-                    publishStartupCatalog(displayCatalog)
                     val selected = MediaType.entries.associateWith(sessionManager::getSyncCategories)
                     _recentlyAdded.value = withContext(Dispatchers.IO) {
                         mediaDao.getRecentlyAdded().filter { it.categoryId in selected.getValue(it.type) }
@@ -1132,28 +1237,29 @@ class MediaViewModel(
                     }
                 }
                 prefetchEpgForCategory(lastLiveCategoryIndex)
-                showStatusMessage(if (syncCategoryOptions.values.all { it.isEmpty() }) {
-                    "Visar sparade kategorier. Kategorierna kunde inte uppdateras."
-                } else "Innehållet är uppdaterat")
+                if (needsLibrarySync) showStatusMessage("Innehållet är uppdaterat")
                 reportReady(true)
                 scheduleCachedLiveLookupRebuild()
                 refreshHomeDiscovery()
+            } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                startupError = catalogError(e)
+                showStatusMessage(null)
+                reportReady(false)
             } catch (e: kotlinx.coroutines.CancellationException) {
+                if (e is SessionManager.PlaybackPriority) showStatusMessage(null)
                 diagnosticOutcome = "cancelled"
                 throw e
             } catch (e: Exception) {
                 diagnosticOutcome = "caught_${e.javaClass.simpleName}"
                 if (!contentAvailable) {
-                    startupError = "Servern svarade inte i tid eller kategorierna kunde inte läsas. Inga automatiska nya försök görs."
+                    startupError = catalogError(e)
                     showStatusMessage(null)
                 } else {
-                    showStatusMessage("Synkningen misslyckades. Försök igen i Inställningar.")
+                    showStatusMessage(catalogError(e))
                 }
                 reportReady(false)
             } finally {
-                uiState = uiState.copy(isLoading = false)
-                isUpdatingBackground = false
-                isFetching = false
                 try {
                     StartupDiagnostics.rows(mediaDao, "startup_after")
                     StartupDiagnostics.event("startup_state_end", "pending=${sessionManager.isSyncSelectionPending()}")
@@ -1352,21 +1458,19 @@ class MediaViewModel(
 
     fun toggleFavorite(media: MediaSource) {
         viewModelScope.launch(Dispatchers.IO) {
-            val entity = mediaDao.getMediaById(media.id, media.type) ?: return@launch
-            val newFavStatus = !entity.isFavorite
-            mediaDao.updateFavoriteWithDate(media.id, media.type, newFavStatus, if (newFavStatus) System.currentTimeMillis() else 0)
-            
+            if (!sessionManager.isCurrent()) return@launch
+            val newFavStatus = mediaDao.toggleFavorite(media.identity()) ?: return@launch
             withContext(Dispatchers.Main) {
                 // Uppdatera selectedMedia om det är det vi tittar på
-                if (selectedMedia?.id == media.id) {
+                if (selectedMedia?.identity() == media.identity()) {
                     selectedMedia = selectedMedia?.copy(isFavorite = newFavStatus)
                 }
 
                 // Uppdatera uiState-kategorier för att reflektera ändringen i listorna
                 uiState = uiState.copy(
-                    liveCategories = uiState.liveCategories.updateFavoriteInCategory(media.id, newFavStatus, MediaType.LIVE),
-                    movieCategories = uiState.movieCategories.updateFavoriteInCategory(media.id, newFavStatus, MediaType.MOVIE),
-                    seriesCategories = uiState.seriesCategories.updateFavoriteInCategory(media.id, newFavStatus, MediaType.SERIES)
+                    liveCategories = if (media.type == MediaType.LIVE) uiState.liveCategories.updateFavoriteInCategory(media, newFavStatus) else uiState.liveCategories,
+                    movieCategories = if (media.type == MediaType.MOVIE) uiState.movieCategories.updateFavoriteInCategory(media, newFavStatus) else uiState.movieCategories,
+                    seriesCategories = if (media.type == MediaType.SERIES) uiState.seriesCategories.updateFavoriteInCategory(media, newFavStatus) else uiState.seriesCategories
                 )
                 if (media.type == MediaType.LIVE) {
                     preparedEpgCategoryIds.remove("FAVORITES")
@@ -1379,9 +1483,9 @@ class MediaViewModel(
         }
     }
 
-    private fun List<GroupedMedia>.updateFavoriteInCategory(id: Int, isFav: Boolean, type: MediaType): List<GroupedMedia> {
+    private fun List<GroupedMedia>.updateFavoriteInCategory(media: MediaSource, isFav: Boolean): List<GroupedMedia> {
         val updatedList = this.map { group ->
-            group.copy(items = group.items.map { if (it.id == id) it.copy(isFavorite = isFav) else it })
+            group.copy(items = group.items.map { if (it.identity() == media.identity()) it.copy(isFavorite = isFav) else it })
         }
 
         // Uppdatera den dedikerade "FAVORITER"-kategorin om den finns
@@ -1390,13 +1494,13 @@ class MediaViewModel(
                 val currentItems = group.items.toMutableList()
                 if (isFav) {
                     // Om det inte redan finns i Favoriter (och matchar typen), lägg till det
-                    val itemToAdd = updatedList.flatMap { it.items }.find { it.id == id && it.type == type }
-                    if (itemToAdd != null && currentItems.none { it.id == id }) {
-                        if (type == MediaType.LIVE) currentItems.add(itemToAdd)
+                    val itemToAdd = updatedList.flatMap { it.items }.find { it.identity() == media.identity() }
+                    if (itemToAdd != null && currentItems.none { it.identity() == media.identity() }) {
+                        if (media.type == MediaType.LIVE) currentItems.add(itemToAdd)
                         else currentItems.add(0, itemToAdd)
                     }
                 } else {
-                    currentItems.removeAll { it.id == id }
+                    currentItems.removeAll { it.identity() == media.identity() }
                 }
                 group.copy(items = currentItems)
             } else {
@@ -1443,7 +1547,7 @@ class MediaViewModel(
                 val epgByChannel = _repository.getEpgForChannels(missingEpgIds)
                 putAllEntries = epgByChannel.size
                 withContext(Dispatchers.Main) {
-                    fullEpgData.putAll(epgByChannel)
+                    epgByChannel.forEach { (key, data) -> if (key !in fullEpgData) fullEpgData[key] = data }
                     loadedFullEpgIds.addAll(missingEpgIds)
                 }
                 preparedEpgCategoryIds.add(categoryKey)
@@ -1503,65 +1607,36 @@ class MediaViewModel(
         // uppdatering av kanallistan. Parametrarna behålls tills alla gamla anrop är borta.
     }
 
-    /**
-     * Hämtar nuvarande program för en kanal. 
-     * Icke-suspending för att kunna anropas direkt från Compose.
-     * Om data saknas triggas en bakgrundshämtning.
-     */
-    fun getEpgForId(id: Int, type: MediaType, name: String? = null): EpgListing? {
-        val now = System.currentTimeMillis() / 1000
-        val cacheKey = "${type}_$id"
-        
-        // 1. Snabb-cache för nuvarande program (i minnet)
-        currentEpgCache[cacheKey]?.let { cached ->
-            if (now >= (cached.startTimestamp ?: 0L) && now < (cached.stopTimestamp ?: 0L)) return cached
-        }
-
-        // 2. Försök hitta EPG-ID och data i SnapshotStateMap
-        var epgId = channelToEpgMap[id]
-        if (epgId != null) {
-            fullEpgData[epgId]?.let { listings ->
-                val current = listings.find { (it.startTimestamp ?: 0) <= now && (it.stopTimestamp ?: 0) > now }
-                if (current != null) {
-                    currentEpgCache[cacheKey] = current
-                    return current
-                }
-            }
-            if (loadedFullEpgIds.contains(epgId)) return null
-        }
-
-        // 3. Om vi saknar data, hämta i bakgrunden
-        if (!fetchingEpgIds.contains(id)) {
-            fetchingEpgIds.add(id)
-            viewModelScope.launch(Dispatchers.IO) {
-                try {
-                    val media = mediaDao.getMediaById(id, type)
-                    val finalEpgId = epgId ?: media?.epgId?.takeIf { it.isNotBlank() } ?: "stream:$id"
-                    val channelName = name ?: media?.title
-                    
-                    withContext(Dispatchers.Main) { channelToEpgMap[id] = finalEpgId }
-                    
-                    val epg = _repository.getEpgForChannel(finalEpgId, channelName)
-                    if (epg.isNotEmpty()) {
-                        withContext(Dispatchers.Main) {
-                            fullEpgData[finalEpgId] = epg
-                            loadedFullEpgIds.add(finalEpgId)
-                            val current = epg.find { (it.startTimestamp ?: 0) <= now && (it.stopTimestamp ?: 0) > now }
-                            if (current != null) {
-                                currentEpgCache[cacheKey] = current
-                            }
+    // Owned by LaunchedEffect, so scrolling or changing channel cancels queued work.
+    suspend fun observeGuide(id: Int, current: Boolean = false) {
+        delay(if (current) 200 else 450)
+        while (sessionManager.isCurrent()) {
+            try {
+                val (key, listings) = _repository.visibleGuide(id, current) ?: return
+                if (!sessionManager.isCurrent()) return
+                channelToEpgMap[id] = key
+                if (listings.isNotEmpty()) {
+                    fullEpgData[key] = listings
+                    synchronized(favoriteTimelineLock) {
+                        val state = _favoriteTimelineState.value
+                        if (state.rows.any { it.epgId == key }) {
+                            _favoriteTimelineState.value = state.copy(rows = state.rows.map {
+                                if (it.epgId == key) it.copy(programs = listings) else it
+                            })
                         }
-                    } else {
-                        withContext(Dispatchers.Main) { loadedFullEpgIds.add(finalEpgId) }
                     }
-                } catch (e: Exception) {
-                } finally {
-                    withContext(Dispatchers.Main) { fetchingEpgIds.remove(id) }
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w("Guide", e.javaClass.simpleName)
             }
+            delay(5 * 60_000L)
         }
-        return null
     }
+
+    fun getEpgForId(id: Int, type: MediaType, name: String? = null): EpgListing? =
+        if (type == MediaType.LIVE) getCachedCurrentEpgForId(id) else null
 
     fun getNextEpgForId(id: Int, type: MediaType, name: String? = null): EpgListing? {
         val current = getEpgForId(id, type, name) ?: return null
@@ -1570,49 +1645,6 @@ class MediaViewModel(
         val listings = fullEpgData[epgId] ?: return null
         
         return listings.find { it.startTimestamp == current.stopTimestamp }
-    }
-
-    /**
-     * Hämtar hela tablån för en kanal (för EPG Grid).
-     * Icke-suspending. Triggar bakgrundshämtning om saknas.
-     */
-    fun getFullEpgForId(id: Int, type: MediaType, name: String? = null): List<EpgListing> {
-        val epgId = channelToEpgMap[id]
-        
-        if (epgId != null) {
-            fullEpgData[epgId]?.let { return it }
-            if (loadedFullEpgIds.contains(epgId)) return emptyList()
-        }
-        
-        val key = epgId ?: "unknown_$id"
-        if (!fetchingFullEpgIds.contains(key)) {
-            fetchingFullEpgIds.add(key)
-            viewModelScope.launch(Dispatchers.IO) {
-                try {
-                    val finalEpgId = epgId ?: run {
-                        val media = mediaDao.getMediaById(id, type)
-                        media?.epgId?.also {
-                            withContext(Dispatchers.Main) { channelToEpgMap[id] = it }
-                        }
-                    }
-                    if (finalEpgId != null) {
-                        val epg = _repository.getEpgForChannel(finalEpgId, name)
-                        if (epg.isNotEmpty()) {
-                            withContext(Dispatchers.Main) {
-                                fullEpgData[finalEpgId] = epg
-                                loadedFullEpgIds.add(finalEpgId)
-                            }
-                        } else {
-                            withContext(Dispatchers.Main) { loadedFullEpgIds.add(finalEpgId) }
-                        }
-                    }
-                } catch (e: Exception) {
-                } finally {
-                    withContext(Dispatchers.Main) { fetchingFullEpgIds.remove(key) }
-                }
-            }
-        }
-        return emptyList()
     }
 
     fun getIconForId(id: Int, type: MediaType, name: String? = null): String? {
@@ -1627,31 +1659,24 @@ class MediaViewModel(
 
     fun refreshDataManually() {
         val creds = sessionManager.getLogin() ?: return
-        fetchData(creds.second, creds.third, forceRefresh = true)
+        if (isUpdatingBackground || ProviderTraffic.limited(creds.first)) return
+        fetchData(creds.second, creds.third, diagnosticTrigger = "retry")
     }
 
     fun refreshTvChannels() {
         if (isUpdatingBackground) return
         if (requiresSyncSelection) { openSyncSelection(); return }
-        viewModelScope.launch {
+        launchSync(catalog = true) { resuming ->
             try {
-                val creds = sessionManager.getLogin() ?: return@launch
-                isUpdatingBackground = true
+                val creds = sessionManager.getLogin() ?: return@launchSync
                 showStatusMessage("Uppdaterar TV-kanaler...")
 
                 withContext(Dispatchers.IO) {
-                    val liveResult = _repository.syncLiveChannels(creds.second, creds.third)
+                    val liveResult = _repository.syncLiveChannels(creds.second, creds.third, force = !resuming)
                     invalidateFavoriteTimeline()
-                    _repository.fetchAndStoreEpg(creds.second, creds.third)
-                    invalidateFavoriteTimeline(epgChanged = true)
                     _repository.resolveLiveIcons()
-                    withContext(Dispatchers.Main) {
-                        fullEpgData.clear()
-                        preparedEpgCategoryIds.clear()
-                        loadedFullEpgIds.clear()
-                        currentEpgCache.clear()
-                    }
-                    val liveData = _repository.getJustCategories(MediaType.LIVE, creds.second, creds.third, forceRefresh = true)
+
+                    val liveData = loadSelectedRoomCatalog().getValue(MediaType.LIVE)
                     val allFavs = mediaDao.getFavorites()
 
                     withContext(Dispatchers.Main) {
@@ -1664,16 +1689,15 @@ class MediaViewModel(
                         )
                         loadItemsForCategory(MediaType.LIVE, liveData.firstOrNull()?.categoryId)
                     }
-                    if (liveResult.isCompleteSuccess) scheduleCachedLiveLookupRebuild()
+                    scheduleCachedLiveLookupRebuild()
+                    liveResult.requireComplete()
                 }
 
                 showStatusMessage("Spellista för TV-Kanaler uppdaterades")
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                showStatusMessage("Synkningen misslyckades. Försök igen.")
-            } finally {
-                isUpdatingBackground = false
+                showStatusMessage(catalogError(e))
             }
         }
     }
@@ -1681,18 +1705,18 @@ class MediaViewModel(
     fun refreshVodLibrary() {
         if (isUpdatingBackground) return
         if (requiresSyncSelection) { openSyncSelection(); return }
-        viewModelScope.launch {
+        launchSync(catalog = true) { resuming ->
             try {
-                val creds = sessionManager.getLogin() ?: return@launch
-                isUpdatingBackground = true
+                val creds = sessionManager.getLogin() ?: return@launchSync
                 showStatusMessage("Uppdaterar film & serier...")
 
                 withContext(Dispatchers.IO) {
-                    _repository.syncVodLibrary(creds.second, creds.third)
-                    val movieData = _repository.getJustCategories(MediaType.MOVIE, creds.second, creds.third, forceRefresh = true)
-                    val seriesData = _repository.getJustCategories(MediaType.SERIES, creds.second, creds.third, forceRefresh = true)
+                    val vodResult = _repository.syncVodLibrary(creds.second, creds.third, force = !resuming)
+                    val catalog = loadSelectedRoomCatalog()
+                    val movieData = catalog.getValue(MediaType.MOVIE)
+                    val seriesData = catalog.getValue(MediaType.SERIES)
                     val allFavs = mediaDao.getFavorites()
-                    val history = sessionManager.getHistory()
+                    val history = visibleHistory()
 
                     withContext(Dispatchers.Main) {
                         fun List<GroupedMedia>.withExtras(type: MediaType): List<GroupedMedia> {
@@ -1705,6 +1729,7 @@ class MediaViewModel(
                         }
 
                         uiState = uiState.copy(
+                            history = history,
                             movieCategories = movieData.withExtras(MediaType.MOVIE),
                             seriesCategories = seriesData.withExtras(MediaType.SERIES)
                         )
@@ -1714,29 +1739,34 @@ class MediaViewModel(
 
                         _recentlyAdded.value = mediaDao.getRecentlyAdded().filter { it.categoryId in sessionManager.getSyncCategories(it.type) }.map { it.toMediaSource() }
                     }
+                    vodResult.requireComplete()
                 }
 
                 showStatusMessage("Spellista för Film/Serier uppdaterades")
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                showStatusMessage("Synkningen misslyckades. Försök igen.")
-            } finally {
-                isUpdatingBackground = false
+                showStatusMessage(catalogError(e))
             }
         }
     }
 
+    val manualGuide = SyncActivity()
+    val detailActivity = tmdbMetadataRepository?.detailActivity ?: SyncActivity()
+    val trends = SyncActivity()
+
     fun refreshEpgOnly() {
         if (isUpdatingBackground) return
         if (requiresSyncSelection) { openSyncSelection(); return }
-        viewModelScope.launch {
+        launchSync {
             try {
-                val creds = sessionManager.getLogin() ?: return@launch
-                isUpdatingBackground = true
+                val creds = sessionManager.getLogin() ?: return@launchSync
                 showStatusMessage("Uppdaterar tablåer...")
                 invalidateFavoriteTimeline()
-                _repository.fetchAndStoreEpg(creds.second, creds.third, forceRefresh = true)
+                manualGuide.observe { finish ->
+                    check(_repository.fetchAndStoreEpg(creds.second, creds.third, forceRefresh = true).isCompleteSuccess)
+                    finish(Status.COMPLETE)
+                }
                 invalidateFavoriteTimeline(epgChanged = true)
                 fullEpgData.clear()
                 preparedEpgCategoryIds.clear()
@@ -1745,24 +1775,19 @@ class MediaViewModel(
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                showStatusMessage("Synkningen misslyckades. Försök igen.")
-            } finally {
-                isUpdatingBackground = false
+                showStatusMessage(catalogError(e))
             }
         }
     }
 
     fun performOptimization() {
-        viewModelScope.launch(Dispatchers.IO) {
-            isUpdatingBackground = true
+        launchSync {
             showStatusMessage("Optimerar databas...")
-            database.openHelper.writableDatabase.execSQL("VACUUM")
-            val now = System.currentTimeMillis() / 1000
-            mediaDao.deleteOldEpg(now)
-            withContext(Dispatchers.Main) {
-                showStatusMessage("Databasen har optimerats")
-                isUpdatingBackground = false
+            withContext(Dispatchers.IO) {
+                database.openHelper.writableDatabase.execSQL("VACUUM")
+                mediaDao.deleteOldEpg(System.currentTimeMillis() / 1000)
             }
+            showStatusMessage("Databasen har optimerats")
         }
     }
 
@@ -1770,8 +1795,7 @@ class MediaViewModel(
         sessionManager.setUseLocalPicons(enabled)
         piconCache.clear()
         _repository.invalidatePiconCaches()
-        viewModelScope.launch {
-            isUpdatingBackground = true
+        launchSync {
             showStatusMessage(if (enabled) "Lokala ikoner aktiveras..." else "Lokala ikoner avaktiveras...")
             if (enabled) {
                 withContext(Dispatchers.IO) {
@@ -1782,7 +1806,6 @@ class MediaViewModel(
             loadStartupItems(reload = true)
             withContext(Dispatchers.Main) {
                 showStatusMessage(if (enabled) "Lokala ikoner aktiverade" else "Lokala ikoner avaktiverade")
-                isUpdatingBackground = false
             }
         }
     }
@@ -1816,8 +1839,9 @@ class MediaViewModel(
         }
     }
 
-    fun fetchSeriesDetails(seriesId: Int) {
-        if (lastLoadedSeriesId == seriesId && selectedSeriesInfo != null) {
+    fun loadSeriesInfo(media: MediaSource) {
+        val seriesId = media.id
+        if (lastLoadedSeries == media.identity() && selectedSeriesInfo != null) {
             offerSeriesTmdbYear(seriesId, selectedSeriesInfo)
             return
         }
@@ -1827,25 +1851,15 @@ class MediaViewModel(
         viewModelScope.launch {
             try {
                 val creds = sessionManager.getLogin() ?: return@launch
-                val info = try {
-                    _repository.api.getSeriesInfo(creds.second, creds.third, seriesId)
-                } catch (e: IOException) {
-                    if (requestId != seriesDetailsRequestId) return@launch
-                    if (BuildConfig.DEBUG) {
-                        android.util.Log.d(
-                            "SeriesDetails",
-                            "id=$seriesId request=$requestId outcome=retry_io category=${e.javaClass.simpleName}"
-                        )
-                    }
-                    _repository.api.getSeriesInfo(creds.second, creds.third, seriesId)
-                }
+                val info = _repository.api.getSeriesInfo(creds.second, creds.third, seriesId)
                 if (requestId == seriesDetailsRequestId) {
+                    sessionManager.restoreEpisodes(media, info.episodes.orEmpty().values.flatten())
                     selectedSeriesInfo = info
-                    lastLoadedSeriesId = seriesId
+                    lastLoadedSeries = media.identity()
                     offerSeriesTmdbYear(seriesId, info)
                 }
             } catch (e: Exception) {
-                e.printStackTrace()
+                android.util.Log.w("MediaDetails", e.javaClass.simpleName)
             } finally {
                 if (requestId == seriesDetailsRequestId) {
                     isDetailsLoading = false
@@ -1867,10 +1881,6 @@ class MediaViewModel(
         deleteFavorites()
     }
 
-    fun loadSeriesInfo(seriesId: Int) {
-        fetchSeriesDetails(seriesId)
-    }
-
     fun loadMovieInfo(movieId: Int) {
         val requestId = ++movieDetailsRequestId
         movieDetailsJob?.cancel()
@@ -1887,7 +1897,7 @@ class MediaViewModel(
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                e.printStackTrace()
+                android.util.Log.w("MediaDetails", e.javaClass.simpleName)
             } finally {
                 if (requestId == movieDetailsRequestId) {
                     isDetailsLoading = false
@@ -1933,19 +1943,36 @@ class MediaViewModel(
                 discoverySeries = persistent.series
             }
 
-            val moviesFresh = discoveryRepository.isDiscoveryFresh(persistent.moviesCachedAt)
-            val seriesFresh = discoveryRepository.isDiscoveryFresh(persistent.seriesCachedAt)
-            if (!moviesFresh) {
-                val result = discoveryRepository.refreshMovies(localMovies)
-                if (result.status == com.example.mmtv.repository.DiscoveryRefreshStatus.SUCCESS) {
-                    withContext(Dispatchers.Main) { discoveryMovies = result.items }
-                }
-            }
-            if (!seriesFresh) {
-                val result = discoveryRepository.refreshSeries(localSeries)
-                if (result.status == com.example.mmtv.repository.DiscoveryRefreshStatus.SUCCESS) {
-                    withContext(Dispatchers.Main) { discoverySeries = result.items }
-                }
+            val moviesFresh = discoveryRepository.isDiscoveryFresh(
+                persistent.moviesCachedAt, persistent.savedMovies, persistent.movies.size
+            )
+            val seriesFresh = discoveryRepository.isDiscoveryFresh(
+                persistent.seriesCachedAt, persistent.savedSeries, persistent.series.size
+            )
+            TmdbNetwork.diagnostic("movies fresh=$moviesFresh valid=${persistent.movies.size}/${persistent.savedMovies}")
+            TmdbNetwork.diagnostic("series fresh=$seriesFresh valid=${persistent.series.size}/${persistent.savedSeries}")
+            val moviesDue = !moviesFresh && localMovies.isNotEmpty()
+            val seriesDue = !seriesFresh && localSeries.isNotEmpty()
+            if (!moviesDue && !seriesDue) return@launch
+            trends.observe { finish ->
+                val results = listOfNotNull(
+                    if (moviesDue) discoveryRepository.refreshMovies(localMovies).also {
+                        if (it.status == DiscoveryRefreshStatus.SUCCESS) {
+                            withContext(Dispatchers.Main) { discoveryMovies = it.items }
+                        }
+                    } else null,
+                    if (seriesDue) discoveryRepository.refreshSeries(localSeries).also {
+                        if (it.status == DiscoveryRefreshStatus.SUCCESS) {
+                            withContext(Dispatchers.Main) { discoverySeries = it.items }
+                        }
+                    } else null
+                )
+                finish(when {
+                    results.any { it.status == DiscoveryRefreshStatus.LIMITED } -> Status.LIMITED
+                    results.any { it.status == DiscoveryRefreshStatus.FAILURE } -> Status.ERROR
+                    results.all { it.items.isEmpty() } -> Status.EMPTY
+                    else -> Status.COMPLETE
+                })
             }
         }
     }
@@ -1958,7 +1985,7 @@ class MediaViewModel(
     suspend fun resolveMediaForDetails(media: MediaSource): MediaSource {
         if (media.type != MediaType.SERIES) return media
         val canonicalMedia = withContext(Dispatchers.IO) {
-            mediaDao.getMediaById(media.id, MediaType.SERIES)?.toMediaSource()
+            mediaDao.getMediaById(media.id, MediaType.SERIES)?.takeIf { it.identity() == media.identity() }?.toMediaSource()
         }
         return resolveCanonicalSeriesDetailsMedia(media, canonicalMedia)
     }
@@ -2014,7 +2041,11 @@ class MediaViewModel(
 
     fun addToHistory(media: MediaSource, episode: Episode? = null) {
         sessionManager.addToHistory(media, episode)
-        val newHistory = sessionManager.getHistory()
+        val latest = sessionManager.getHistory().firstOrNull() ?: return
+        if (latest.identity() != media.identity()) return
+        val newHistory = (listOf(latest) + uiState.history.filterNot {
+            it.type == media.type && it.id == media.id
+        }).take(50)
         uiState = uiState.copy(
             history = newHistory.filter { it.categoryId in sessionManager.getSyncCategories(it.type) },
             movieCategories = uiState.movieCategories.updateHistoryInCategory(newHistory, MediaType.MOVIE),
@@ -2039,12 +2070,17 @@ class MediaViewModel(
     var appUpdateError by mutableStateOf<String?>(null)
     var isDownloadingAppUpdate by mutableStateOf(false)
 
-    fun checkForAppUpdate(context: android.content.Context) {
+    private val updateManager = com.example.mmtv.util.UpdateManager(context.applicationContext)
+
+    fun restoreAppUpdate(onResult: (com.example.mmtv.util.UpdateInstallResult) -> Unit) {
+        if (updateManager.hasPendingDownload()) startAppUpdate(onResult)
+    }
+
+    fun checkForAppUpdate() {
         viewModelScope.launch {
             isCheckingForAppUpdate = true
             isAppUpToDate = false
             appUpdateError = null
-            val updateManager = com.example.mmtv.util.UpdateManager(context)
             val result = updateManager.checkForUpdates(BuildConfig.VERSION_NAME)
             appUpdateInfo = result.updateInfo
             isAppUpToDate = result.isUpToDate
@@ -2054,18 +2090,14 @@ class MediaViewModel(
     }
 
     fun startAppUpdate(
-        context: android.content.Context,
         onResult: (com.example.mmtv.util.UpdateInstallResult) -> Unit = {}
     ) {
-        val info = appUpdateInfo ?: return
         if (isDownloadingAppUpdate) return
-
+        val info = appUpdateInfo
+        if (info == null && !updateManager.hasPendingDownload()) return
         isDownloadingAppUpdate = true
         appUpdateError = null
-        com.example.mmtv.util.UpdateManager(context).downloadAndInstall(
-            apkUrl = info.apkUrl,
-            expectedSize = info.assetSize
-        ) { result ->
+        val finished: (com.example.mmtv.util.UpdateInstallResult) -> Unit = { result ->
             isDownloadingAppUpdate = false
             when (result) {
                 com.example.mmtv.util.UpdateInstallResult.Started -> {
@@ -2080,6 +2112,11 @@ class MediaViewModel(
                 }
             }
             onResult(result)
+        }
+        if (updateManager.hasPendingDownload()) {
+            updateManager.restoreDownload(finished)
+        } else if (info != null) {
+            updateManager.downloadAndInstall(info.apkUrl, info.assetSize, finished)
         }
     }
 }

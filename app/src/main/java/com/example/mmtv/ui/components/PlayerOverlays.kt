@@ -1,6 +1,6 @@
 package com.example.mmtv.ui.components
 
-import com.example.mmtv.ui.theme.AccentColor
+import androidx.compose.foundation.BorderStroke
 import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.*
@@ -29,7 +29,6 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.onKeyEvent
@@ -57,6 +56,8 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.*
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
 
 data class EpgUiItem(
     val id: String,
@@ -70,6 +71,14 @@ data class EpgUiItem(
     val source: EpgListing
 )
 
+private val Panel = Color(0xEB141B24)
+private val Tile = Color(0xD9202830)
+private val Cyan = Color(0xFF20C9F5)
+private val Mint = Color(0xFF65D6C1)
+private val Secondary = Color(0xFFC1CCD6)
+private val Hairline = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f))
+private val FocusRing = BorderStroke(2.dp, Cyan)
+
 @Composable
 fun CastButton(modifier: Modifier = Modifier) {
     AndroidView(
@@ -78,7 +87,9 @@ fun CastButton(modifier: Modifier = Modifier) {
             // which MediaRouteButton needs for contrast calculations.
             val themedContext = android.view.ContextThemeWrapper(context, androidx.appcompat.R.style.Theme_AppCompat_NoActionBar)
             MediaRouteButton(themedContext).apply {
-                CastButtonFactory.setUpMediaRouteButton(themedContext, this)
+                // Call the SDK on main, letting its async overload load Cast on IO.
+                CastButtonFactory.setUpMediaRouteButton(themedContext, Dispatchers.IO.asExecutor(), this)
+                    .addOnFailureListener { visibility = android.view.View.GONE }
             }
         },
         modifier = modifier
@@ -124,10 +135,10 @@ fun ActionButton(
                 if (it.isFocused) onFocus() else onBlur()
             }
             .onKeyEvent(onKeyEvent),
-        color = Color(0xFF141414),
+        color = Tile,
         contentColor = Color.White,
         shape = RoundedCornerShape(8.dp),
-        border = if (isFocused) androidx.compose.foundation.BorderStroke(3.dp, AccentColor) else androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.1f))
+        border = if (isFocused) FocusRing else Hairline
     ) {
         Column(
             modifier = Modifier.fillMaxSize(),
@@ -168,10 +179,10 @@ fun RecentChannelButton(
                 if (it.isFocused) onFocus() else onBlur()
             }
             .onKeyEvent(onKeyEvent),
-        color = Color(0xFF141414),
+        color = Tile,
         contentColor = Color.White,
         shape = RoundedCornerShape(8.dp),
-        border = if (isFocused) androidx.compose.foundation.BorderStroke(3.dp, AccentColor) else androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.1f))
+        border = if (isFocused) FocusRing else Hairline
     ) {
         Box(
             modifier = Modifier
@@ -320,13 +331,6 @@ fun ChannelListItem(
 
     val piconUrl = item.icon
 
-    // Optimering: Skippa animateColorAsState för omedelbar respons
-    val backgroundColor = when {
-        hasFocus -> viewModel.currentThemeColor.copy(alpha = 0.7f)
-        isSelected -> viewModel.currentThemeColor.copy(alpha = 0.25f)
-        else -> Color.Transparent
-    }
-
     val imageRequest = remember(piconUrl) {
         ImageRequest.Builder(context)
             .data(piconUrl)
@@ -340,18 +344,14 @@ fun ChannelListItem(
             .fillMaxWidth()
             .height(76.dp)
             .onFocusChanged { hasFocus = it.isFocused }
-            .graphicsLayer {
-                // Hårdvaruaccelererad skalning
-                scaleX = if (hasFocus) 1.03f else 1.0f
-                scaleY = if (hasFocus) 1.03f else 1.0f
-            }
             .clickable(
                 interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
                 indication = null,
                 onClick = { onClick() }
             ),
-        color = backgroundColor,
-        shape = RoundedCornerShape(8.dp)
+        color = if (isSelected) Mint.copy(alpha = 0.13f) else Tile,
+        border = if (hasFocus) FocusRing else Hairline,
+        shape = RoundedCornerShape(12.dp)
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 16.dp),
@@ -422,12 +422,13 @@ private fun ChannelProgramStatus(
         }
     }
 
+    if (isVisible) LaunchedEffect(channelId) { viewModel.observeGuide(channelId) }
     val epg = viewModel.getCachedCurrentEpgForId(channelId, now)
     if (epg != null) {
         Text(
             text = epg.title ?: "",
             style = MaterialTheme.typography.bodyMedium,
-            color = if (hasFocus) Color.White else Color.LightGray,
+            color = if (hasFocus) Color.White else Secondary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
@@ -439,7 +440,7 @@ private fun ChannelProgramStatus(
             LinearProgressIndicator(
                 progress = { progress.coerceIn(0f, 1f) },
                 modifier = Modifier.padding(top = 6.dp).fillMaxWidth().height(4.dp).clip(CircleShape),
-                color = viewModel.currentThemeColor,
+                color = Cyan,
                 trackColor = Color.White.copy(alpha = 0.1f)
             )
         }
@@ -447,7 +448,7 @@ private fun ChannelProgramStatus(
         Text(
             text = "Ingen programinfo",
             style = MaterialTheme.typography.bodySmall,
-            color = Color.Gray.copy(alpha = 0.5f),
+            color = Secondary,
             maxLines = 1
         )
     }
@@ -472,7 +473,7 @@ fun ModernProgramDetailBox(epg: EpgListing?, channel: MediaSource?, viewModel: M
         modifier = Modifier.fillMaxWidth(),
         color = Color.White.copy(alpha = 0.05f),
         shape = RoundedCornerShape(16.dp),
-        border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.1f))
+        border = Hairline
     ) {
         Row(modifier = Modifier.padding(24.dp)) {
             if (channel != null) {
@@ -510,7 +511,7 @@ fun ModernProgramDetailBox(epg: EpgListing?, channel: MediaSource?, viewModel: M
                         fontWeight = FontWeight.Black
                     )
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 8.dp)) {
-                        Text(text = "$start - $stop", color = viewModel.currentThemeColor, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
+                        Text(text = "$start - $stop", color = Cyan, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
                         Spacer(modifier = Modifier.width(16.dp))
                         Text(text = "$duration min", color = Color.Gray)
                         if (channel != null) {
@@ -521,7 +522,7 @@ fun ModernProgramDetailBox(epg: EpgListing?, channel: MediaSource?, viewModel: M
                     Text(
                         text = epg.description ?: "Ingen beskrivning tillgänglig.",
                         style = MaterialTheme.typography.bodyLarge,
-                        color = Color.LightGray,
+                        color = Secondary,
                         maxLines = 5,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -558,11 +559,64 @@ fun MiniProgramGuideItem(epg: EpgListing, isCurrent: Boolean, themeColor: Color)
         Text(
             text = epg.title ?: "",
             style = MaterialTheme.typography.bodyLarge,
-            color = if (isCurrent) Color.White else Color.LightGray,
+            color = if (isCurrent) Color.White else Secondary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal
         )
+    }
+}
+
+@Composable
+private fun QuickGuide(
+    listings: List<EpgListing>,
+    current: EpgListing?,
+    now: Long,
+    formatter: DateTimeFormatter,
+    modifier: Modifier
+) {
+    val ordered = remember(listings) {
+        listings.filter { (it.stopTimestamp ?: 0L) > (it.startTimestamp ?: 0L) }
+            .sortedBy { it.startTimestamp }
+            .distinctBy { it.startTimestamp }
+    }
+    val upcoming = ordered.asSequence().filter { (it.startTimestamp ?: 0L) > now }.take(3)
+    val programs = listOfNotNull(current) + upcoming
+    if (programs.isEmpty()) return
+
+    BoxWithConstraints(modifier.fillMaxWidth()) {
+        // Lämna alltid plats för kanalinfo och kontroller på låga skärmar.
+        if (maxHeight >= 52.dp) {
+            val count = if (maxWidth >= 720.dp) 4 else 3
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                programs.take(count).forEach { program ->
+                    val live = program === current
+                    Surface(
+                        modifier = Modifier.weight(1f),
+                        color = if (live) Panel else Tile,
+                        shape = RoundedCornerShape(10.dp),
+                        border = if (live) BorderStroke(1.dp, Mint.copy(alpha = 0.65f)) else Hairline
+                    ) {
+                        Column(Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+                            val start = formatter.format(Instant.ofEpochSecond(program.startTimestamp ?: 0L))
+                            val stop = formatter.format(Instant.ofEpochSecond(program.stopTimestamp ?: 0L))
+                            Text(
+                                if (live) "NU  $start–$stop" else "$start–$stop",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = if (live) Mint else Secondary,
+                                maxLines = 1
+                            )
+                            Text(
+                                program.title.orEmpty(), color = Color.White,
+                                style = MaterialTheme.typography.bodyMedium,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -639,14 +693,19 @@ fun QuickInfoOverlay(
             )
         }
 
+        QuickGuide(
+            viewModel.getCachedFullEpgForId(media.id), epg, now, timeFormatter,
+            Modifier.weight(1f, fill = false)
+        )
+
         // Main Program Banner
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(vertical = 4.dp),
-            color = Color.Black.copy(alpha = 0.85f),
+            color = Panel,
             shape = RoundedCornerShape(12.dp),
-            border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.1f))
+            border = Hairline
         ) {
             Row(
                 modifier = Modifier.padding(16.dp),
@@ -706,7 +765,7 @@ fun QuickInfoOverlay(
                             Text(
                                 text = "$start - $stop",
                                 style = MaterialTheme.typography.bodyMedium,
-                                color = Color.LightGray
+                                color = Secondary
                             )
                             Spacer(modifier = Modifier.width(12.dp))
                             Box(modifier = Modifier.width(1.dp).height(12.dp).background(Color.Gray))
@@ -714,7 +773,7 @@ fun QuickInfoOverlay(
                             Text(
                                 text = "${(remaining / 60).coerceAtLeast(0)} min kvar",
                                 style = MaterialTheme.typography.bodyMedium,
-                                color = viewModel.currentThemeColor
+                                color = Mint
                             )
                         }
                         
@@ -732,7 +791,7 @@ fun QuickInfoOverlay(
                                     modifier = Modifier
                                         .fillMaxWidth(progress)
                                         .fillMaxHeight()
-                                        .background(viewModel.currentThemeColor)
+                                        .background(Cyan)
                                 )
                             }
                         }
@@ -1007,13 +1066,14 @@ private fun TvSideEpgPanel(
             }
         }
     }
+    if (isVisible && channel != null) LaunchedEffect(channel.id) { viewModel.observeGuide(channel.id) }
     val listings = channel?.let { viewModel.getCachedFullEpgForId(it.id) }.orEmpty()
     val upcoming = remember(channel?.id, listings, now) {
         listings.asSequence().filter { (it.stopTimestamp ?: 0) > now }.take(5).toList()
     }
     Column(
         modifier = modifier
-            .background(Color(0xE6101010))
+            .background(Panel)
             .padding(24.dp)
     ) {
         Text(
@@ -1027,17 +1087,17 @@ private fun TvSideEpgPanel(
         Text(
             text = "PROGRAMGUIDE",
             style = MaterialTheme.typography.labelLarge,
-            color = viewModel.currentThemeColor
+            color = Cyan
         )
         Spacer(Modifier.height(12.dp))
         if (upcoming.isEmpty()) {
-            Text("Ingen programinformation", color = Color.LightGray)
+            Text("Ingen programinformation", color = Secondary)
         } else {
             upcoming.forEach { epg ->
                 MiniProgramGuideItem(
                     epg = epg,
                     isCurrent = (epg.startTimestamp ?: 0) <= now && (epg.stopTimestamp ?: 0) > now,
-                    themeColor = viewModel.currentThemeColor
+                    themeColor = Cyan
                 )
             }
         }
@@ -1164,7 +1224,7 @@ fun SideOverlay(
                         modifier = Modifier
                             .fillMaxHeight()
                             .width(280.dp)
-                            .background(Color(0xFF101010))
+                            .background(Panel)
                             .padding(vertical = 16.dp, horizontal = 8.dp)
                     ) {
                         itemsIndexed(
@@ -1209,7 +1269,7 @@ fun SideOverlay(
                     modifier = Modifier
                         .fillMaxHeight()
                         .width(420.dp)
-                        .background(Color(0xFF101010))
+                        .background(Panel)
                 ) {
                     val currentCategoryTitle = remember(categories, viewModel.lastLiveCategoryIndex) {
                         categories.getOrNull(viewModel.lastLiveCategoryIndex)?.title ?: ""
@@ -1224,7 +1284,7 @@ fun SideOverlay(
                             Icon(
                                 imageVector = currentCategoryIcon,
                                 contentDescription = null,
-                                tint = viewModel.currentThemeColor,
+                                tint = Cyan,
                                 modifier = Modifier.size(20.dp)
                             )
                             Spacer(modifier = Modifier.width(10.dp))
@@ -1232,7 +1292,7 @@ fun SideOverlay(
                         Text(
                             text = overlayCategoryDisplayTitle(currentCategoryTitle, currentCategory?.categoryId).uppercase(),
                             style = MaterialTheme.typography.titleMedium,
-                            color = viewModel.currentThemeColor,
+                            color = Cyan,
                             fontWeight = FontWeight.Black,
                             letterSpacing = 2.sp
                         )
@@ -1310,7 +1370,7 @@ fun SideOverlay(
                                     MiniProgramGuideItem(
                                         epg = epg,
                                         isCurrent = idx == 0 && (epg.startTimestamp ?: 0) <= now,
-                                        themeColor = viewModel.currentThemeColor
+                                        themeColor = Cyan
                                     )
                                 }
                             }
@@ -1415,7 +1475,7 @@ fun EpgModal(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.85f)),
+            .background(Color.Black.copy(alpha = 0.45f)),
         contentAlignment = Alignment.Center
     ) {
         Card(
@@ -1423,9 +1483,9 @@ fun EpgModal(
                 .fillMaxWidth(0.85f)
                 .fillMaxHeight(0.85f)
                 .clickable(enabled = false) {},
-            colors = CardDefaults.cardColors(containerColor = Color(0xFF1A1A1A)),
+            colors = CardDefaults.cardColors(containerColor = Panel),
             shape = MaterialTheme.shapes.large,
-            border = CardDefaults.outlinedCardBorder().copy(brush = SolidColor(Color.White.copy(alpha = 0.1f)))
+            border = Hairline
         ) {
             Column(modifier = Modifier.padding(24.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1449,7 +1509,7 @@ fun EpgModal(
                     Spacer(modifier = Modifier.width(16.dp))
                     Column {
                         Text(text = media.title ?: "Programguide", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.ExtraBold, color = Color.White)
-                        Text(text = "Programtablå", style = MaterialTheme.typography.bodyMedium, color = viewModel.currentThemeColor)
+                        Text(text = "Programtablå", style = MaterialTheme.typography.bodyMedium, color = Cyan)
                     }
                     Spacer(modifier = Modifier.weight(1f))
                     IconButton(onClick = onClose) { 
@@ -1466,7 +1526,7 @@ fun EpgModal(
                     ) {
                         CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                         Spacer(modifier = Modifier.width(10.dp))
-                        Text("Hämtar tidigare program…", color = Color.LightGray)
+                        Text("Hämtar tidigare program…", color = Secondary)
                     }
                 }
                 
@@ -1497,15 +1557,29 @@ fun EpgModal(
                                         if (canPlayArchive) onPlayArchive(epg.source)
                                     }
                                     .padding(vertical = 4.dp),
-                                color = if (isItemFocused) viewModel.currentThemeColor.copy(alpha = 0.25f)
-                                        else if (epg.isCurrent) Color.White.copy(alpha = 0.05f)
-                                        else Color.Transparent,
-                                shape = MaterialTheme.shapes.medium
+                                color = if (epg.isCurrent) Mint.copy(alpha = 0.10f) else Tile,
+                                border = if (isItemFocused) FocusRing else Hairline,
+                                shape = RoundedCornerShape(12.dp)
                             ) {
                                 Row(modifier = Modifier.padding(16.dp)) {
-                                    Column(modifier = Modifier.width(120.dp)) {
-                                        Text(text = epg.startText, style = MaterialTheme.typography.titleMedium, color = if (epg.isCurrent) viewModel.currentThemeColor else Color.White, fontWeight = FontWeight.Bold)
-                                        Text(text = epg.stopText, style = MaterialTheme.typography.bodySmall, color = Color.Gray)
+                                    Column(modifier = Modifier.width(96.dp)) {
+                                        if (epg.isCurrent) {
+                                            Text("NU", color = Mint, fontWeight = FontWeight.Bold,
+                                                style = MaterialTheme.typography.labelMedium)
+                                        }
+                                        Text(text = epg.startText, style = MaterialTheme.typography.titleMedium, color = Color.White, fontWeight = FontWeight.Bold)
+                                        Text(text = epg.stopText, style = MaterialTheme.typography.bodySmall, color = Secondary)
+                                        if (epg.isCurrent) {
+                                            val progress = (nowTs - epg.startTimestamp).toFloat() /
+                                                (epg.stopTimestamp - epg.startTimestamp)
+                                            LinearProgressIndicator(
+                                                progress = { progress },
+                                                modifier = Modifier.padding(top = 6.dp).width(68.dp)
+                                                    .height(3.dp).clip(CircleShape),
+                                                color = Cyan,
+                                                trackColor = Color.White.copy(alpha = 0.12f)
+                                            )
+                                        }
                                     }
                                     
                                     Column(modifier = Modifier.weight(1f)) {
@@ -1513,20 +1587,20 @@ fun EpgModal(
                                             text = epg.title, 
                                             style = MaterialTheme.typography.titleLarge, 
                                             fontWeight = if (epg.isCurrent) FontWeight.ExtraBold else FontWeight.Bold,
-                                            color = if (epg.isCurrent) viewModel.currentThemeColor else Color.White
+                                            color = Color.White
                                         )
                                         if (epg.description.isNotBlank()) {
                                             Text(
                                                 text = epg.description, 
                                                 style = MaterialTheme.typography.bodyMedium, 
-                                                color = Color.LightGray,
+                                                color = Secondary,
                                                 maxLines = if (isItemFocused) 10 else 2,
                                                 overflow = TextOverflow.Ellipsis
                                             )
                                         }
                                         if (canPlayArchive) {
                                             Surface(
-                                                color = viewModel.currentThemeColor.copy(alpha = if (isItemFocused) 0.9f else 0.65f),
+                                                color = Cyan.copy(alpha = if (isItemFocused) 0.24f else 0.12f),
                                                 shape = RoundedCornerShape(6.dp)
                                             ) {
                                                 Text(

@@ -2,6 +2,8 @@ package com.example.mmtv.repository
 
 import android.util.Log
 import android.content.Context
+import com.example.mmtv.api.TmdbNetwork
+import com.example.mmtv.repository.SyncActivity.Status
 import com.example.mmtv.BuildConfig
 import com.example.mmtv.api.TmdbApi
 import com.example.mmtv.model.DetailMetadata
@@ -12,6 +14,8 @@ import com.example.mmtv.model.TmdbCredits
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import retrofit2.HttpException
 import java.io.IOException
 import java.io.File
@@ -163,6 +167,7 @@ object TmdbTitleMatcher {
 
 enum class DiscoveryRefreshStatus {
     SUCCESS,
+    LIMITED,
     FAILURE
 }
 
@@ -176,24 +181,33 @@ data class PersistentDiscoverySnapshot(
     val movies: List<HomeDiscoveryItem> = emptyList(),
     val series: List<HomeDiscoveryItem> = emptyList(),
     val moviesCachedAt: Long? = null,
-    val seriesCachedAt: Long? = null
+    val seriesCachedAt: Long? = null,
+    val savedMovies: Int = 0,
+    val savedSeries: Int = 0
 )
 
 class TmdbMetadataRepository(
-    private val api: TmdbApi?,
-    context: Context? = null
+    api: TmdbApi? = null,
+    context: Context? = null,
+    storageSuffix: String = "",
+    apiFactory: () -> TmdbApi? = { api }
 ) {
+    // Trends and details may race. Only IO workers ever enter the lazy initializer.
+    private val deferredApi = lazy(apiFactory)
+    private suspend fun client() = withContext(Dispatchers.IO) { deferredApi.value }
+
     private data class CacheKey(val type: MediaType, val normalizedTitle: String, val year: Int?)
 
     private val memoryCache = ConcurrentHashMap<CacheKey, DetailMetadata>()
     private val gson = Gson()
     private val discoveryCacheFile = context?.applicationContext?.filesDir
-        ?.resolve("tmdb_home_discovery.json")
+        ?.resolve("tmdb_home_discovery$storageSuffix.json")
     private val discoveryCacheLock = Any()
 
     private data class PersistentDiscoveryItem(
         val tmdbId: Int,
         val localMediaId: Int,
+        val localTitle: String? = null,
         val title: String,
         val posterUrl: String? = null,
         val backdropUrl: String? = null,
@@ -214,6 +228,7 @@ class TmdbMetadataRepository(
 
     private sealed interface DiscoveryFetchResult {
         data class Success(val candidateCount: Int, val items: List<HomeDiscoveryItem>) : DiscoveryFetchResult
+        data object Limited : DiscoveryFetchResult
         data object Failure : DiscoveryFetchResult
     }
 
@@ -232,6 +247,7 @@ class TmdbMetadataRepository(
         localSeries: List<MediaSource>
     ): PersistentDiscoverySnapshot {
         val file = readPersistentFile()
+        if (file == null) TmdbNetwork.diagnostic("discovery cache miss")
         if (file == null) {
             logPersistent("cache_miss")
             return PersistentDiscoverySnapshot()
@@ -244,12 +260,16 @@ class TmdbMetadataRepository(
             movies = movies,
             series = series,
             moviesCachedAt = file.movies?.cachedAt,
-            seriesCachedAt = file.series?.cachedAt
+            seriesCachedAt = file.series?.cachedAt,
+            savedMovies = file.movies?.items.orEmpty().size,
+            savedSeries = file.series?.items.orEmpty().size
         )
     }
 
-    fun isDiscoveryFresh(cachedAt: Long?, now: Long = System.currentTimeMillis()): Boolean =
-        cachedAt != null && now - cachedAt in 0 until DISCOVERY_FRESHNESS_MS
+    fun isDiscoveryFresh(cachedAt: Long?, saved: Int, valid: Int, now: Long = System.currentTimeMillis()): Boolean {
+        val ttl = if (valid > 0 && valid == saved) DISCOVERY_FRESHNESS_MS else 15 * 60_000L
+        return cachedAt != null && now - cachedAt in 0 until ttl
+    }
 
     suspend fun refreshMovies(localMedia: List<MediaSource>): DiscoveryRefreshResult =
         refresh(MediaType.MOVIE, localMedia)
@@ -260,12 +280,14 @@ class TmdbMetadataRepository(
     private suspend fun refresh(type: MediaType, localMedia: List<MediaSource>): DiscoveryRefreshResult {
         logDiscoveryRefresh(type, "start")
         val fetched = discover(type, localMedia)
+        if (fetched is DiscoveryFetchResult.Limited) return DiscoveryRefreshResult(DiscoveryRefreshStatus.LIMITED)
         if (fetched is DiscoveryFetchResult.Failure) {
             logDiscoveryRefresh(type, "failure")
             return DiscoveryRefreshResult(DiscoveryRefreshStatus.FAILURE)
         }
         val success = fetched as DiscoveryFetchResult.Success
         persist(type, success.items, System.currentTimeMillis())
+        TmdbNetwork.diagnostic("$type matches=${success.items.size}")
         logDiscoveryRefresh(type, "success matches=${success.items.size}")
         return DiscoveryRefreshResult(
             status = DiscoveryRefreshStatus.SUCCESS,
@@ -284,6 +306,7 @@ class TmdbMetadataRepository(
         val matched: List<HomeDiscoveryItem>
         val candidateCount: Int
         try {
+            val api = client()
             when (type) {
                 MediaType.MOVIE -> {
                     val results = (1..2).flatMap { api?.getTrendingMovies(it)?.results ?: throw IOException("TMDB API unavailable") }.take(30)
@@ -334,6 +357,7 @@ class TmdbMetadataRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (e is HttpException && e.code() == 429) return DiscoveryFetchResult.Limited
             logDiscoveryRefresh(type, "failure=${e.javaClass.simpleName}")
             return DiscoveryFetchResult.Failure
         }
@@ -353,6 +377,8 @@ class TmdbMetadataRepository(
             .associateBy { it.id }
         return bucket.items.orEmpty().mapNotNull { cached ->
             val local = localById[cached.localMediaId] ?: return@mapNotNull null
+            // A provider can reuse an ID. Older cache entries lack the original local title.
+            if (cached.localTitle == null || cached.localTitle != local.title) return@mapNotNull null
             HomeDiscoveryItem(
                 media = local,
                 tmdbId = cached.tmdbId,
@@ -388,6 +414,7 @@ class TmdbMetadataRepository(
                     PersistentDiscoveryItem(
                         tmdbId = it.tmdbId,
                         localMediaId = it.media.id,
+                        localTitle = it.media.title,
                         title = it.title,
                         posterUrl = it.posterUrl,
                         backdropUrl = it.backdropUrl,
@@ -427,7 +454,7 @@ class TmdbMetadataRepository(
         }
         val age = bucket.cachedAt?.let { (System.currentTimeMillis() - it).coerceAtLeast(0L) }
         Log.d("TmdbDiscoveryCache", "$label: hit ageMs=${age ?: "unknown"} " +
-            "fresh=${isDiscoveryFresh(bucket.cachedAt)} cached=${bucket.items.size} validLocal=${valid.size}")
+            "fresh=${isDiscoveryFresh(bucket.cachedAt, bucket.items.size, valid.size)} cached=${bucket.items.size} validLocal=${valid.size}")
     }
 
     private fun logDiscoveryRefresh(type: MediaType, event: String) {
@@ -476,27 +503,41 @@ class TmdbMetadataRepository(
     private fun imageUrl(path: String?, size: String): String? =
         path?.trim()?.takeIf { it.isNotEmpty() }?.let { "https://image.tmdb.org/t/p/$size/${it.trimStart('/')}" }
 
+    val detailActivity = SyncActivity()
+
     suspend fun getMetadata(request: TmdbLookupRequest): DetailMetadata? {
-        if (api == null) return null
         val searchTitle = TmdbTitleMatcher.cleanSearchTitle(request.catalogTitle)
         val normalizedTitle = TmdbTitleMatcher.normalizeTitle(searchTitle)
         if (normalizedTitle.isBlank()) return null
         val cacheKey = CacheKey(request.key.mediaType, normalizedTitle, request.year)
         memoryCache[cacheKey]?.let {
+            TmdbNetwork.diagnostic("detail cache hit")
             log(request, normalizedTitle, "cache_hit")
             return it
         }
 
+        TmdbNetwork.diagnostic("detail cache miss")
         log(request, normalizedTitle, "requested")
-        val metadata = try {
+        return detailActivity.observe { finish ->
+            val metadata = fetchMetadata(request, searchTitle, normalizedTitle, finish)
+            if (metadata != null) memoryCache[cacheKey] = metadata
+            metadata
+        }
+    }
+
+    private suspend fun fetchMetadata(
+        request: TmdbLookupRequest, searchTitle: String, normalizedTitle: String, finish: (Status) -> Unit
+    ): DetailMetadata? {
+        return try {
             when (request.key.mediaType) {
                 MediaType.MOVIE -> loadMovie(request, searchTitle, normalizedTitle)
                 MediaType.SERIES -> loadSeries(request, searchTitle, normalizedTitle)
                 MediaType.LIVE -> null
-            }
+            }.also { finish(if (it == null) Status.EMPTY else Status.COMPLETE) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: HttpException) {
+            if (e.code() == 429) finish(Status.LIMITED)
             log(request, normalizedTitle, "http_error status=${e.code()}")
             null
         } catch (e: IOException) {
@@ -506,8 +547,6 @@ class TmdbMetadataRepository(
             log(request, normalizedTitle, "parse_or_unexpected_error category=${e.javaClass.simpleName}")
             null
         }
-        if (metadata != null) memoryCache[cacheKey] = metadata
-        return metadata
     }
 
     private suspend fun loadMovie(
@@ -515,7 +554,7 @@ class TmdbMetadataRepository(
         title: String,
         normalizedTitle: String
     ): DetailMetadata? {
-        val client = api ?: return null
+        val client = client() ?: return null
         val candidates = client.searchMovies(title, request.year).results.map {
             TmdbMatchCandidate(it.id, it.title, it.originalTitle, it.releaseDate)
         }
@@ -539,7 +578,7 @@ class TmdbMetadataRepository(
         title: String,
         normalizedTitle: String
     ): DetailMetadata? {
-        val client = api ?: return null
+        val client = client() ?: return null
         val candidates = client.searchTv(title, request.year).results.map {
             TmdbMatchCandidate(it.id, it.name, it.originalName, it.firstAirDate)
         }

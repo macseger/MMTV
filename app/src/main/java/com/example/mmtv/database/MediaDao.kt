@@ -1,6 +1,9 @@
 package com.example.mmtv.database
 
 import androidx.room.*
+import com.example.mmtv.model.ContentIdentity
+import com.example.mmtv.model.MediaType
+import com.example.mmtv.model.identity
 
 @Dao
 interface MediaDao {
@@ -10,6 +13,50 @@ interface MediaDao {
 
     @Query("SELECT * FROM media_items WHERE LOWER(title) LIKE LOWER(:query)")
     suspend fun searchMedia(query: String): List<MediaEntity>
+
+    @Query("SELECT * FROM category_sync WHERE type=:type")
+    suspend fun checkpoints(type: MediaType): List<CategorySync>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun checkpoint(value: CategorySync)
+
+    @Query("DELETE FROM category_sync WHERE type=:type AND categoryId=:id")
+    suspend fun forgetCategory(type: MediaType, id: String)
+
+    @Query("DELETE FROM media_items WHERE type=:type AND categoryId=:id")
+    suspend fun deleteCategory(type: MediaType, id: String)
+
+    @Transaction
+    suspend fun pruneCategories(type: MediaType, selected: Set<String>) {
+        getCategoriesByType(type).mapNotNull { it.categoryId }.filterNot(selected::contains).forEach {
+            deleteCategory(type, it)
+            forgetCategory(type, it)
+        }
+    }
+
+    // ABORT on a primary-key collision with another category. REPLACE would silently
+    // remove a row from an unrelated, possibly still unrefreshed category.
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertCategory(items: List<MediaEntity>)
+
+    @Query(FavoriteStorage.PROJECT + " AND categoryId=:id")
+    suspend fun projectCategory(type: MediaType, id: String)
+
+    @Transaction
+    suspend fun publishCategory(value: CategorySync, items: List<MediaEntity>) {
+        val type = value.type
+        val id = value.categoryId
+        require(items.all { it.type == type && it.categoryId == id && it.identity().usable() && !it.isFavorite })
+        require(value.emptyResponse == items.isEmpty())
+        // One unexpected [] must not erase a working snapshot. Confirm on the
+        // next scheduled or manual refresh, never with an immediate retry.
+        if (items.isNotEmpty() || checkpoints(type).any { it.categoryId == id && it.emptyResponse }) {
+            deleteCategory(type, id)
+            insertCategory(items)
+            projectCategory(type, id)
+        }
+        checkpoint(value)
+    }
 
     @Query("SELECT * FROM media_items WHERE type = :type AND categoryId IN (:categoryIds) AND LOWER(title) LIKE LOWER(:query) LIMIT :limit")
     suspend fun searchMediaByType(
@@ -34,7 +81,7 @@ interface MediaDao {
     @Query("SELECT id, epgId FROM media_items WHERE type = :type AND (isFavorite = 1 OR categoryId IN (:categoryIds))")
     suspend fun getEpgScopeRows(type: com.example.mmtv.model.MediaType, categoryIds: List<String>): List<EpgScopeRow>
 
-    @Query("SELECT DISTINCT categoryId, categoryName FROM media_items WHERE type = :type ORDER BY categoryOrder ASC")
+    @Query(CategorySync.CATEGORIES)
     suspend fun getCategoriesByType(type: com.example.mmtv.model.MediaType): List<CategorySimple>
 
     @Query("SELECT * FROM media_items WHERE type = :type AND categoryId = :catId ORDER BY itemOrder ASC")
@@ -52,25 +99,57 @@ interface MediaDao {
     @Query("SELECT * FROM media_items WHERE id = :id AND type = :type LIMIT 1")
     suspend fun getMediaById(id: Int, type: com.example.mmtv.model.MediaType): MediaEntity?
 
-    @Query("UPDATE media_items SET isFavorite = 0, favoriteDate = 0")
-    suspend fun clearAllFavorites()
+    @Query("SELECT * FROM saved_favorites ORDER BY favoriteDate")
+    suspend fun savedFavorites(): List<SavedFavorite>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun saveFavorites(entries: List<SavedFavorite>)
+
+    @Delete
+    suspend fun removeFavorites(entries: List<SavedFavorite>)
+
+    @Query("DELETE FROM saved_favorites")
+    suspend fun deleteFavoriteRecords()
 
     @Query("UPDATE media_items SET isFavorite = 0, favoriteDate = 0 WHERE type = :type")
-    suspend fun clearFavoritesByType(type: com.example.mmtv.model.MediaType)
+    suspend fun clearFavoriteFlags(type: MediaType)
 
-    @Query("UPDATE media_items SET isFavorite = 1, favoriteDate = :favDate WHERE id = :id AND type = :type")
-    suspend fun setSingleFavoriteWithDate(id: Int, type: com.example.mmtv.model.MediaType, favDate: Long)
-
-    @Query("UPDATE media_items SET isFavorite = 1, favoriteDate = :favDate WHERE type = :type AND id IN (:ids)")
-    suspend fun setFavoritesByIds(type: com.example.mmtv.model.MediaType, ids: List<Int>, favDate: Long)
+    @Query(FavoriteStorage.PROJECT)
+    suspend fun projectFavorites(type: MediaType)
 
     @Transaction
-    suspend fun updateLiveFavorites(orderedFavIds: List<Int>) {
-        clearFavoritesByType(com.example.mmtv.model.MediaType.LIVE)
-        val baseTime = System.currentTimeMillis()
-        orderedFavIds.forEachIndexed { index, id ->
-            setSingleFavoriteWithDate(id, com.example.mmtv.model.MediaType.LIVE, baseTime + index * 10L)
-        }
+    suspend fun clearAllFavorites() {
+        deleteFavoriteRecords()
+        MediaType.entries.forEach { clearFavoriteFlags(it) }
+    }
+
+    @Transaction
+    suspend fun toggleFavorite(expected: ContentIdentity): Boolean? {
+        val item = getMediaById(expected.id, expected.type) ?: return null
+        if (!expected.usable() || item.identity() != expected) return null
+        val date = if (item.isFavorite) 0L else System.currentTimeMillis()
+        val entry = SavedFavorite(expected, date)
+        if (item.isFavorite) removeFavorites(listOf(entry)) else saveFavorites(listOf(entry))
+        updateFavoriteWithDate(item.id, item.type, !item.isFavorite, date)
+        return !item.isFavorite
+    }
+
+    @Transaction
+    suspend fun updateLiveFavorites(visible: Set<ContentIdentity>, selected: List<ContentIdentity>) {
+        require(visible.all { it.type == MediaType.LIVE })
+        val saved = savedFavorites()
+        val ordered = FavoriteStorage.ordered(saved, visible, selected, System.currentTimeMillis())
+        val retained = selected.toSet()
+        removeFavorites(saved.filter { it.content in visible && it.content !in retained })
+        saveFavorites(ordered)
+        clearFavoriteFlags(MediaType.LIVE)
+        projectFavorites(MediaType.LIVE)
+    }
+
+    @Transaction
+    suspend fun importFavorites(entries: List<SavedFavorite>) {
+        saveFavorites(entries)
+        MediaType.entries.forEach { projectFavorites(it) }
     }
 
     @Query("SELECT * FROM media_items WHERE type != 'LIVE' ORDER BY addedDate DESC LIMIT 10")
@@ -81,11 +160,11 @@ interface MediaDao {
 
     @Transaction
     suspend fun replaceTypePreservingFavorites(type: com.example.mmtv.model.MediaType, items: List<MediaEntity>) {
-        val favorites = getFavorites().filter { it.type == type }.associateBy { it.id }
+        require(items.all { it.type == type && it.identity().usable() })
+        require(items.distinctBy { it.id }.size == items.size)
         deleteByType(type)
-        insertAll(items.map { item ->
-            favorites[item.id]?.let { item.copy(isFavorite = true, favoriteDate = it.favoriteDate) } ?: item
-        })
+        insertAll(items.map { if (it.isFavorite) it.copy(isFavorite = false, favoriteDate = 0) else it })
+        projectFavorites(type)
     }
 
     // EPG Operations

@@ -13,7 +13,18 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
-import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.TransferListener
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.common.MediaItem
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
+import com.example.mmtv.api.NetworkDiagnostics
+import com.example.mmtv.api.ProviderStop
+import com.example.mmtv.api.ProviderTraffic
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
+import java.util.concurrent.TimeUnit
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
@@ -28,8 +39,45 @@ class MmtvPlayer(private val context: Context) {
     private var vodStereoDownmixProcessor: SwitchableStereoDownmixAudioProcessor? = null
     private val sessionManager = SessionManager(context)
 
+    private val transport = OkHttpClient.Builder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .build()
+
+    internal fun source(item: MediaItem, owner: PlaybackTraffic): androidx.media3.exoplayer.source.MediaSource {
+        val server = requireNotNull(sessionManager.getLogin()).first
+        val client = ProviderTraffic.configure(
+            transport.newBuilder(), server.toHttpUrl(), sessionManager.userAgent(),
+            NetworkDiagnostics.Kind.VIDEO, owner
+        ).build()
+        val policy = object : DefaultLoadErrorHandlingPolicy(3) {
+            override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+                if (ProviderStop.from(loadErrorInfo.exception) != null || ProviderTraffic.limited(server)) {
+                    return C.TIME_UNSET
+                }
+                val delay = super.getRetryDelayMsFor(loadErrorInfo)
+                if (delay == C.TIME_UNSET || loadErrorInfo.errorCount > 2) return C.TIME_UNSET
+                NetworkDiagnostics.record(NetworkDiagnostics.Kind.VIDEO, NetworkDiagnostics.Phase.RETRY)
+                return maxOf(delay, 1_000L)
+            }
+        }
+        val traffic = object : TransferListener {
+            override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
+            override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {
+                if (isNetwork) owner.startedTransfer()
+            }
+            override fun onBytesTransferred(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean, bytesTransferred: Int) {
+                if (isNetwork) owner.transferred(bytesTransferred)
+            }
+            override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
+        }
+        return DefaultMediaSourceFactory(context)
+            .setDataSourceFactory(OkHttpDataSource.Factory(client).setTransferListener(traffic))
+            .setLoadErrorHandlingPolicy(policy)
+            .createMediaSource(item)
+    }
+
     fun createPlayer(isLive: Boolean): ExoPlayer {
-        val loadErrorHandlingPolicy = DefaultLoadErrorHandlingPolicy(3)
 
         // Live ska starta så fort en spelbar bildruta finns. VOD får hålla mer data
         // för att klara korta nätverksdippar utan avbrott.
@@ -82,18 +130,8 @@ class MmtvPlayer(private val context: Context) {
                 .build()
         }
 
-        // DataSource factory med User-Agent TiviMate - servrar är ofta extremt optimerade för denna UA
-        val dataSourceFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent("TiviMate/5.1.0 (Linux; Android 11)")
-            .setAllowCrossProtocolRedirects(true)
-
         val player = ExoPlayer.Builder(context, renderersFactory)
             .setTrackSelector(trackSelector)
-            .setMediaSourceFactory(
-                DefaultMediaSourceFactory(context)
-                    .setDataSourceFactory(dataSourceFactory)
-                    .setLoadErrorHandlingPolicy(loadErrorHandlingPolicy)
-            )
             .setLoadControl(loadControl)
             .setHandleAudioBecomingNoisy(true)
             .setDeviceVolumeControlEnabled(true)

@@ -96,7 +96,7 @@ class EpgParser {
                 eventType = parser.next()
             }
         } catch (e: Exception) {
-            e.printStackTrace()
+            android.util.Log.w("EpgParser", e.javaClass.simpleName)
         }
         return result
     }

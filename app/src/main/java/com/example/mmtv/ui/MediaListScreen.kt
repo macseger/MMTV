@@ -383,6 +383,7 @@ fun MediaListScreen(
                 // Column 3: EPG Detail Pane
                 Box(modifier = Modifier.weight(1f).fillMaxHeight().background(Color.Black).padding(24.dp)) {
                     focusedMedia?.let { media ->
+                        if (media.type == MediaType.LIVE) LaunchedEffect(media.id) { viewModel.observeGuide(media.id) }
                         val currentEpg = viewModel.getEpgForId(media.id, media.type, media.title)
                         val nextEpg = viewModel.getNextEpgForId(media.id, media.type, media.title)
                         val displayIcon = viewModel.getIconForId(media.id, media.type, media.title) ?: media.icon
@@ -842,6 +843,7 @@ fun TvChannelItem(
     var hasFocus by remember { mutableStateOf(false) }
     
     val displayIcon = viewModel.getIconForId(media.id, media.type, media.title) ?: media.icon
+    if (media.type == MediaType.LIVE) LaunchedEffect(media.id) { viewModel.observeGuide(media.id) }
     val epg = viewModel.getEpgForId(media.id, media.type, media.title)
 
     // Skippa animateColorAsState för "instant" känsla på TV

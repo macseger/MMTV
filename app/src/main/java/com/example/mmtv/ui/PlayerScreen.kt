@@ -7,7 +7,7 @@ import com.example.mmtv.ui.theme.FocusBorderColor
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener
-import androidx.media3.exoplayer.analytics.AnalyticsListener
+import com.example.mmtv.player.PlaybackTraffic
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import android.view.KeyEvent
 import androidx.annotation.OptIn
@@ -41,6 +41,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -58,7 +59,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
-import androidx.media3.common.Timeline
+import com.example.mmtv.api.NetworkDiagnostics
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -66,6 +67,8 @@ import androidx.media3.ui.PlayerView
 import com.example.mmtv.api.SessionManager
 import com.example.mmtv.model.GroupedMedia
 import com.example.mmtv.model.MediaSource
+import com.example.mmtv.model.identity
+import com.example.mmtv.model.playbackKey
 import com.example.mmtv.model.MediaType
 import com.example.mmtv.model.Episode
 import com.example.mmtv.model.EpgListing
@@ -155,39 +158,46 @@ fun PlayerScreen(
     val playbackPathSegments = remember(url) { Uri.parse(Uri.decode(url)).pathSegments }
     val isActualLiveRoute = playbackPathSegments.any { it.equals("live", ignoreCase = true) }
     val isCatchupPlayback = isLiveStream && playbackPathSegments.any { it.equals("timeshift", ignoreCase = true) }
+    if (isLiveStream && !isCatchupPlayback) {
+        LaunchedEffect(media.id) { viewModel.observeGuide(media.id, current = true) }
+    }
     val isTimelinePlayback = media != null && (media.type != MediaType.LIVE || isCatchupPlayback)
     val exoPlayer = remember(isLiveStream) { viewModel.getOrInitializePlayer(isLiveStream) }
 
     val showPlaybackDetails = remember { sessionManager.getShowPlaybackDetails() }
-    var showIntroDetails by remember(url) { mutableStateOf(true) }
-    val detailsVisible = showPlaybackDetails || showIntroDetails
+    val owner = remember(exoPlayer, url) { PlaybackTraffic() }
+    val active = viewModel.ownsPlayback(owner)
+    var startedAt by remember(owner) { mutableStateOf<Long?>(null) }
+    var showIntroDetails by remember(owner) { mutableStateOf(false) }
+    var speed by remember(owner) { mutableStateOf<PlaybackTraffic.Sample?>(null) }
+    val detailsVisible = active && startedAt != null && (showPlaybackDetails || showIntroDetails)
+    LaunchedEffect(owner, active, startedAt) {
+        val start = startedAt ?: return@LaunchedEffect
+        if (!active) return@LaunchedEffect
+        while (viewModel.ownsPlayback(owner)) {
+            val elapsed = android.os.SystemClock.elapsedRealtime() - start
+            val nextUpdate = PlaybackTraffic.nextUpdateMs(elapsed, showPlaybackDetails)
+            if (nextUpdate == 0L) {
+                showIntroDetails = false
+                owner.stop()
+                break
+            }
+            speed = owner.sample()
+            delay(nextUpdate)
+        }
+    }
     val frameRateEstimator = remember(url) { FrameRateEstimator() }
     var measuredFps by remember(url) { mutableStateOf<Float?>(null) }
-    var networkBitrate by remember(url) { mutableStateOf<Long?>(null) }
     var detailVideoFormat by remember(url) { mutableStateOf<Format?>(null) }
     DisposableEffect(exoPlayer, url, detailsVisible) {
-        val listener = object : AnalyticsListener {
-            override fun onBandwidthEstimate(
-                eventTime: AnalyticsListener.EventTime,
-                totalLoadTimeMs: Int,
-                totalBytesLoaded: Long,
-                bitrateEstimate: Long
-            ) {
-                if (totalLoadTimeMs > 0 && totalBytesLoaded > 0 && bitrateEstimate > 0) {
-                    networkBitrate = bitrateEstimate
-                }
-            }
-        }
         val frameListener = VideoFrameMetadataListener { presentationTimeUs, _, _, _ ->
             frameRateEstimator.addFrame(presentationTimeUs)
         }
         if (detailsVisible) {
-            exoPlayer.addAnalyticsListener(listener)
             exoPlayer.setVideoFrameMetadataListener(frameListener)
         }
         onDispose {
             if (detailsVisible) {
-                exoPlayer.removeAnalyticsListener(listener)
                 exoPlayer.clearVideoFrameMetadataListener(frameListener)
             }
         }
@@ -199,14 +209,6 @@ fun PlayerScreen(
                 measuredFps = frameRateEstimator.framesPerSecond()
                 delay(500)
             }
-        }
-    }
-
-    val hasVideoDetails = detailVideoFormat != null
-    LaunchedEffect(url, hasVideoDetails) {
-        if (hasVideoDetails) {
-            delay(5000)
-            showIntroDetails = false
         }
     }
 
@@ -427,13 +429,7 @@ fun PlayerScreen(
     val isSubtitlesVisible by remember { derivedStateOf { overlayState == OverlayState.SUBTITLES } }
     val isSideOverlayVisible by remember { derivedStateOf { overlayState == OverlayState.CHANNELS || overlayState == OverlayState.CATEGORIES } }
 
-    val currentPlaybackId = remember(media, viewModel.playingEpisode) {
-        if (isSeries && viewModel.playingEpisode != null) {
-            viewModel.playingEpisode?.id ?: media.id.toString()
-        } else {
-            media?.id?.toString() ?: "0"
-        }
-    }
+    val currentPlaybackId = media?.playbackKey(if (isSeries) currentEpisode else null)
 
     // --- FEEDBACK STATES ---
     var showFavoriteFeedback by remember { mutableStateOf(false) }
@@ -566,11 +562,11 @@ fun PlayerScreen(
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner, exoPlayer) {
+    DisposableEffect(lifecycleOwner, exoPlayer, owner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_PAUSE -> {
-                    if (!viewModel.isInPipMode) {
+                    if (viewModel.ownsPlayback(owner) && !viewModel.isInPipMode && activity?.isInPictureInPictureMode != true) {
                         exoPlayer.pause()
                         isPlaying = false
                     }
@@ -578,12 +574,10 @@ fun PlayerScreen(
                 Lifecycle.Event.ON_STOP -> {
                     val activityIsBackgrounded =
                         activity?.lifecycle?.currentState?.isAtLeast(Lifecycle.State.STARTED) == false
-                    if (!viewModel.isInPipMode && activityIsBackgrounded) {
-                        if (isLiveStream) {
-                            exoPlayer.stop()
-                            exoPlayer.clearMediaItems()
-                            isPlaying = false
-                        }
+                    if (viewModel.ownsPlayback(owner) && activityIsBackgrounded &&
+                        !viewModel.isInPipMode && activity?.isInPictureInPictureMode != true) {
+                        viewModel.endPlayback(owner)
+                        isPlaying = false
                         onBackgrounded()
                     }
                 }
@@ -617,7 +611,7 @@ fun PlayerScreen(
                 isCurrentMediaSeekable = exoPlayer.isCurrentMediaItemSeekable &&
                     exoPlayer.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
             }
-            if (media?.type != MediaType.LIVE && isPlaying) {
+            if (currentPlaybackId != null && isPlaying && viewModel.ownsPlayback(owner)) {
                 counter++
                 if (counter >= 30) {
                     sessionManager.savePlaybackPosition(currentPlaybackId, currentPosition, duration)
@@ -628,14 +622,15 @@ fun PlayerScreen(
         }
     }
 
-    LaunchedEffect(url) {
+    LaunchedEffect(owner) {
+        viewModel.beginPlayback(owner)
+        if (!viewModel.ownsPlayback(owner)) return@LaunchedEffect
         isCurrentMediaSeekable = false
         availableSubtitles = emptyList()
         availableAudioTracks = emptyList()
         focusManager.clearFocus()
         if (media != null) {
             viewModel.addToHistory(media, if (isSeries) viewModel.playingEpisode else null)
-            viewModel.updateThemeColorFromIcon(media.icon)
         }
         if (media?.type == MediaType.LIVE) {
             viewModel.setLiveCategoryByMediaId(media.id)
@@ -643,15 +638,13 @@ fun PlayerScreen(
 
         val mediaItem = MediaItem.Builder().setUri(url).build()
         
-        // En liten delay hjälper vissa enheter att släppa den förra ytan (Surface)
-        // innan vi förbereder nästa ström, vilket förhindrar svart bild.
-        exoPlayer.stop()
-        exoPlayer.clearMediaItems()
-        delay(if (isLiveStream) 50 else 150)
-
-        exoPlayer.setMediaItem(mediaItem)
+        // Coalesce rapid channel changes. Outgoing navigation entries may still be composed.
+        delay(if (isLiveStream) 200 else 150)
+        if (!viewModel.ownsPlayback(owner)) return@LaunchedEffect
+        viewModel.preparePlayback(owner, mediaItem, currentPlaybackId)
+        viewModel.updateThemeColorFromIcon(media?.icon)
         if (media?.type != MediaType.LIVE) {
-            val savedPos = sessionManager.getPlaybackPosition(currentPlaybackId)
+            val savedPos = currentPlaybackId?.let(sessionManager::getPlaybackPosition) ?: 0L
             if (savedPos > 0) exoPlayer.seekTo(savedPos)
         }
         exoPlayer.prepare()
@@ -662,48 +655,10 @@ fun PlayerScreen(
         val listener = object : Player.Listener {
             private var compatibilityRetryAttempted = false
 
-            fun logSeekCapabilities(event: String) {
-                if (!isLiveStream) return
-
-                val timeline = exoPlayer.currentTimeline
-                val mediaItemIndex = exoPlayer.currentMediaItemIndex
-                val window = if (
-                    !timeline.isEmpty &&
-                    mediaItemIndex != C.INDEX_UNSET &&
-                    mediaItemIndex < timeline.windowCount
-                ) {
-                    timeline.getWindow(mediaItemIndex, Timeline.Window())
-                } else {
-                    null
+            override fun onRenderedFirstFrame() {
+                if (viewModel.ownsPlayback(owner)) {
+                    NetworkDiagnostics.record(NetworkDiagnostics.Kind.VIDEO, NetworkDiagnostics.Phase.FIRST_FRAME)
                 }
-
-                Log.i(
-                    "MMTV_SEEK_DIAG",
-                    buildString {
-                        append("event=").append(event)
-                        append(" mediaType=").append(media?.type)
-                        append(" isCatalogLive=").append(isLiveStream)
-                        append(" mediaId=").append(media?.id)
-                        append(" urlHash=").append(Integer.toHexString(url.hashCode()))
-                        append(" playerIsLive=").append(exoPlayer.isCurrentMediaItemLive)
-                        append(" playerIsSeekable=").append(exoPlayer.isCurrentMediaItemSeekable)
-                        append(" seekCommandAvailable=").append(
-                            exoPlayer.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
-                        )
-                        append(" duration=").append(exoPlayer.duration)
-                        append(" currentPosition=").append(exoPlayer.currentPosition)
-                        append(" currentLiveOffset=").append(exoPlayer.currentLiveOffset)
-                        append(" timelineIsEmpty=").append(timeline.isEmpty)
-                        if (window != null) {
-                            append(" windowIsLive=").append(window.isLive)
-                            append(" windowIsSeekable=").append(window.isSeekable)
-                            append(" windowIsDynamic=").append(window.isDynamic)
-                            append(" windowDurationMs=").append(window.durationMs)
-                            append(" windowDefaultPositionMs=").append(window.defaultPositionMs)
-                            append(" windowStartTimeMs=").append(window.windowStartTimeMs)
-                        }
-                    }
-                )
             }
 
             fun clearCompatibilityRecovery() {
@@ -737,55 +692,57 @@ fun PlayerScreen(
                 audioFormat = exoPlayer.audioFormat
             }
 
-            override fun onTimelineChanged(timeline: Timeline, reason: Int) {
-                isCurrentMediaSeekable = exoPlayer.isCurrentMediaItemSeekable &&
-                    exoPlayer.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
-                logSeekCapabilities("onTimelineChanged(reason=$reason)")
-            }
-
             override fun onAvailableCommandsChanged(availableCommands: Player.Commands) {
                 isCurrentMediaSeekable = exoPlayer.isCurrentMediaItemSeekable &&
                     availableCommands.contains(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
-                logSeekCapabilities("onAvailableCommandsChanged")
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                if (isLiveStream) {
-                    media?.id?.let(onInitialLivePlaybackError)
-                    return
-                }
+                if (!viewModel.ownsPlayback(owner)) return
+                if (!isLiveStream && recoverStereo(error)) return
+                viewModel.endPlayback(owner)
+                if (isLiveStream && viewModel.allowFallback(error)) media?.id?.let(onInitialLivePlaybackError)
+            }
+
+            private fun recoverStereo(error: PlaybackException): Boolean {
                 if (compatibilityRetryAttempted ||
                     error.errorCode != PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED
-                ) return
+                ) return false
 
                 val sinkError = generateSequence<Throwable>(error) { it.cause }
                     .filterIsInstance<AudioSink.InitializationException>()
-                    .firstOrNull() ?: return
+                    .firstOrNull() ?: return false
                 val failedChannelCount = sinkError.format.channelCount
-                if (failedChannelCount <= 2) return
+                if (failedChannelCount <= 2) return false
 
                 val mediaItemIndex = exoPlayer.currentMediaItemIndex
-                if (mediaItemIndex == C.INDEX_UNSET) return
+                if (mediaItemIndex == C.INDEX_UNSET) return false
                 val position = exoPlayer.currentPosition.coerceAtLeast(0L)
                 val shouldPlay = exoPlayer.playWhenReady
-                if (!viewModel.enableVodStereoDownmix(failedChannelCount)) return
+                if (!viewModel.enableVodStereoDownmix(failedChannelCount)) return false
 
                 // Mark the attempt first so a failing stereo output cannot start another retry.
                 compatibilityRetryAttempted = true
                 exoPlayer.seekTo(mediaItemIndex, position)
                 exoPlayer.prepare()
                 exoPlayer.playWhenReady = shouldPlay
+                return true
             }
 
             override fun onIsPlayingChanged(playing: Boolean) {
+                if (!viewModel.ownsPlayback(owner)) return
+                if (playing && startedAt == null) {
+                    startedAt = android.os.SystemClock.elapsedRealtime()
+                    showIntroDetails = true
+                }
                 isPlaying = playing
                 videoFormat = exoPlayer.videoFormat
                 audioFormat = exoPlayer.audioFormat
             }
             override fun onPlaybackStateChanged(playbackState: Int) {
+                if (!viewModel.ownsPlayback(owner)) return
                 isCurrentMediaSeekable = exoPlayer.isCurrentMediaItemSeekable &&
                     exoPlayer.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
-                logSeekCapabilities("onPlaybackStateChanged(state=$playbackState)")
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 videoFormat = exoPlayer.videoFormat
                 audioFormat = exoPlayer.audioFormat
@@ -805,19 +762,10 @@ fun PlayerScreen(
         }
         exoPlayer.addListener(listener)
         onDispose {
-            listener.clearCompatibilityRecovery()
             exoPlayer.removeListener(listener)
-            if (media != null && media.type != MediaType.LIVE) {
-                val currentPos = exoPlayer.currentPosition
-                val dur = exoPlayer.duration
-                if (currentPos > 10000 && (dur == C.TIME_UNSET || currentPos < dur - 5000)) {
-                    sessionManager.savePlaybackPosition(currentPlaybackId, currentPos, dur)
-                } else if (dur != C.TIME_UNSET && currentPos >= dur - 5000) {
-                    sessionManager.clearPlaybackPosition(currentPlaybackId)
-                }
-            }
-            // Vi stoppar inte längre spelaren här eftersom den ägs av ViewModel
-            // och kan behövas för PiP eller snabba kanalbyten.
+            if (!viewModel.ownsPlayback(owner)) return@onDispose
+            listener.clearCompatibilityRecovery()
+            viewModel.endPlayback(owner)
         }
     }
 
@@ -1217,7 +1165,7 @@ fun PlayerScreen(
                             }
                             KeyEvent.KEYCODE_PROG_RED -> {
                                 if (media != null) {
-                                    val isFav = favorites.any { it.id == media.id }
+                                    val isFav = favorites.any { it.identity() == media.identity() }
                                     viewModel.toggleFavorite(media)
                                     favoriteMessage = if (isFav) "Borttagen från favoriter" else "Tillagd i favoriter"
                                     showFavoriteFeedback = true
@@ -1238,7 +1186,10 @@ fun PlayerScreen(
                                         channelNumberBuffer = ""
                                     }
                                     showVodControls && overlayState == OverlayState.NONE -> closeVodControlsAndResume()
-                                    overlayState == OverlayState.NONE -> onBackPressed()
+                                    overlayState == OverlayState.NONE -> {
+                                        viewModel.endPlayback(owner)
+                                        onBackPressed()
+                                    }
                                     overlayState == OverlayState.SUBTITLES || overlayState == OverlayState.AUDIO_TRACKS -> closeTrackModal()
                                     else -> overlayState = OverlayState.NONE
                                 }
@@ -1323,23 +1274,45 @@ fun PlayerScreen(
             val fps = (sourceFps ?: measuredFps)?.let {
                 String.format(Locale.getDefault(), "%.2f", it).trimEnd('0').trimEnd('.', ',')
             }
-            val fpsText = fps?.let { " · ${if (sourceFps == null) "≈ " else ""}$it FPS" } ?: ""
-            val network = networkBitrate?.let {
-                String.format(Locale.getDefault(), "≈ %.1f Mbit/s", it / 1_000_000.0)
-            } ?: "—"
+            val fpsText = fps?.let { " · $it FPS" }.orEmpty()
+            val rate = speed?.let { String.format(Locale.getDefault(), "%.1f", it.bitsPerSecond / 1_000_000.0) } ?: "—"
             Surface(
                 modifier = Modifier.align(Alignment.TopEnd)
-                    .padding(top = 16.dp, end = if (viewModel.isTvMode) 16.dp else 88.dp),
-                color = Color.Black.copy(alpha = 0.65f),
-                shape = RoundedCornerShape(6.dp)
+                    .padding(top = 16.dp, end = if (viewModel.isTvMode) 16.dp else 88.dp)
+                    .width(226.dp),
+                color = Color(0xD914181E),
+                shape = RoundedCornerShape(12.dp)
             ) {
-                Text(
-                    text = "$resolution$fpsText\nNät $network",
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                    color = Color.White.copy(alpha = 0.9f),
-                    fontSize = 12.sp,
-                    lineHeight = 16.sp
-                )
+                Column(Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.Tv, null, tint = Color(0xFFBFCAD6), modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "$resolution$fpsText",
+                            color = Color(0xFFE0E6ED),
+                            fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium,
+                            maxLines = 1, softWrap = false
+                        )
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.ShowChart, null, tint = Color(0xFF74D6A4), modifier = Modifier.size(18.dp))
+                        Text(
+                            text = rate,
+                            modifier = Modifier.weight(1f).alignByBaseline(),
+                            style = MaterialTheme.typography.titleLarge.copy(fontFeatureSettings = "tnum"),
+                            color = Color.White, fontSize = 25.sp, lineHeight = 30.sp,
+                            fontWeight = FontWeight.SemiBold, textAlign = TextAlign.End,
+                            maxLines = 1, softWrap = false
+                        )
+                        Text(
+                            text = "Mbit/s",
+                            modifier = Modifier.padding(start = 7.dp).alignByBaseline(),
+                            color = Color(0xFFBFCAD6), fontSize = 13.sp, lineHeight = 17.sp,
+                            maxLines = 1, softWrap = false
+                        )
+                    }
+                }
             }
         }
 
@@ -1606,6 +1579,7 @@ fun PlayerScreen(
                 favorites.any { it.type == MediaType.LIVE && it.id == currentId }
             }
             FavoriteEpgTimeline(
+                observeGuide = { viewModel.observeGuide(it) },
                 state = timelineState,
                 initialChannelId = initialTimelineChannelId,
                 onChannelSelected = { selectedChannel ->

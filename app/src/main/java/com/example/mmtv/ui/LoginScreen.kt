@@ -2,6 +2,8 @@ package com.example.mmtv.ui
 
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -27,7 +29,7 @@ import androidx.compose.ui.unit.sp
 import com.example.mmtv.R
 
 @Composable
-fun LoginScreen(viewModel: MediaViewModel, onLogin: (String, String, String) -> Unit, isProvisioning: Boolean = false, provisioningStatus: String = "") {
+fun LoginScreen(viewModel: MediaViewModel, onLogin: (String, String, String, String?) -> Unit, isProvisioning: Boolean = false, provisioningStatus: String = "") {
     if (isProvisioning) {
         ProvisioningOverlay(status = provisioningStatus)
         return
@@ -37,6 +39,12 @@ fun LoginScreen(viewModel: MediaViewModel, onLogin: (String, String, String) -> 
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     
+    var editingAgent by remember { mutableStateOf(false) }
+    var overrideAgent by remember { mutableStateOf<String?>(null) }
+    if (editingAgent) {
+        AgentDialog(overrideAgent.orEmpty(), { editingAgent = false }) { overrideAgent = it }
+    }
+
     val loginError = viewModel.loginError
     val focusManager = LocalFocusManager.current
 
@@ -51,7 +59,7 @@ fun LoginScreen(viewModel: MediaViewModel, onLogin: (String, String, String) -> 
         Column(
             modifier = Modifier
                 .weight(1.2f)
-                .fillMaxHeight(),
+                .fillMaxHeight().verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.Center
         ) {
             Text(
@@ -150,15 +158,7 @@ fun LoginScreen(viewModel: MediaViewModel, onLogin: (String, String, String) -> 
                 keyboardActions = KeyboardActions(
                     onDone = { 
                         focusManager.clearFocus()
-                        val cleanHost = host.trim()
-                        val cleanUser = username.trim()
-                        val cleanPass = password.trim()
-                        val finalHost = if (cleanHost.startsWith("http://", ignoreCase = true) || cleanHost.startsWith("https://", ignoreCase = true)) {
-                            cleanHost
-                        } else {
-                            "http://$cleanHost"
-                        }
-                        onLogin(finalHost, cleanUser, cleanPass) 
+                        onLogin(host, username, password, overrideAgent)
                     }
                 )
             )
@@ -166,20 +166,18 @@ fun LoginScreen(viewModel: MediaViewModel, onLogin: (String, String, String) -> 
             
             Button(
                 onClick = { 
-                    val cleanHost = host.trim()
-                    val cleanUser = username.trim()
-                    val cleanPass = password.trim()
-                    val finalHost = if (cleanHost.startsWith("http://", ignoreCase = true) || cleanHost.startsWith("https://", ignoreCase = true)) {
-                        cleanHost
-                    } else {
-                        "http://$cleanHost"
-                    }
-                    onLogin(finalHost, cleanUser, cleanPass) 
+                    onLogin(host, username, password, overrideAgent)
                 },
                 modifier = Modifier.widthIn(max = 400.dp).fillMaxWidth(),
                 shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp)
             ) {
                 Text("LOGGA IN", modifier = Modifier.padding(vertical = 8.dp))
+            }
+            TextButton(onClick = { editingAgent = true }) {
+                Text(
+                    if (overrideAgent.isNullOrBlank()) "Avancerat – User-Agent" else "Avancerat – Anpassad User-Agent",
+                    color = Color.LightGray, fontSize = 13.sp
+                )
             }
         }
 

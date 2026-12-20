@@ -43,4 +43,23 @@ class CategoryCatalogTest {
         assertEquals(1, requests)
         assertTrue(cancelled)
     }
+
+    @Test fun distinguishesAuthCooldownTimeoutAndNetworkFailure() {
+        fun stopped(status: Int) = catalogError(com.example.mmtv.api.ProviderStop(status))
+        assertEquals(stopped(401), stopped(403))
+        assertEquals(4, setOf(stopped(401), stopped(429), catalogError(java.net.SocketTimeoutException()),
+            catalogError(java.io.IOException())).size)
+    }
+
+    @Test fun callerCancellationRetainsOriginalCause() = runBlocking {
+        val cancelled = kotlinx.coroutines.CancellationException("Cancelled")
+        try {
+            loadCategoryCatalog { throw cancelled }
+            fail("Expected cancellation")
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            // Coroutine stack trace recovery may wrap the original cancellation.
+            assertFalse(e is TimeoutCancellationException)
+            assertTrue(generateSequence<Throwable>(e) { it.cause }.any { it === cancelled })
+        }
+    }
 }

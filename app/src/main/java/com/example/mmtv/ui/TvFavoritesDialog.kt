@@ -42,7 +42,7 @@ fun TvFavoritesDialog(viewModel: MediaViewModel) {
         isLoading = true
         val channels = viewModel.getAllLiveChannelsForFavorites()
         allChannels = channels
-        selectedIds = channels.filter { it.isFavorite }.map { it.id }
+        selectedIds = channels.filter { it.isFavorite }.sortedBy { it.favoriteDate }.map { it.id }
         isLoading = false
     }
 
@@ -99,7 +99,8 @@ fun TvFavoritesDialog(viewModel: MediaViewModel) {
                     // Huvudknappar
                     var saveFocused by remember { mutableStateOf(false) }
                     Button(
-                        onClick = { viewModel.saveLiveFavorites(selectedIds) },
+                        enabled = !isLoading,
+                        onClick = { viewModel.saveLiveFavorites(allChannels, selectedIds) },
                         modifier = Modifier
                             .fillMaxWidth()
                             .focusRequester(firstFocus)

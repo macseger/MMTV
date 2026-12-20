@@ -4,6 +4,13 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
+import android.util.Log
+import android.widget.FrameLayout
+import android.widget.ImageView
+import androidx.core.view.doOnPreDraw
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import android.provider.Settings
 import androidx.appcompat.app.AppCompatActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -21,7 +28,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -32,12 +41,15 @@ import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
-import com.example.mmtv.api.ApiClient
 import com.example.mmtv.api.SessionManager
+import com.example.mmtv.api.ProviderTraffic
+import com.example.mmtv.api.NetworkDiagnostics.Phase
 import com.example.mmtv.api.TmdbClient
+import com.example.mmtv.repository.SyncActivity.Status
 import com.example.mmtv.database.MediaDatabase
 import com.example.mmtv.model.MediaType
 import com.example.mmtv.model.MediaSource
+import com.example.mmtv.model.playbackKey
 import com.example.mmtv.model.EpgListing
 import com.example.mmtv.repository.MediaRepository
 import com.example.mmtv.repository.TmdbMetadataRepository
@@ -74,24 +86,95 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var sharedViewModel: MediaViewModel
 
+    private var stopped = false
+
+    override fun onStart() {
+        super.onStart()
+        stopped = false
+    }
+
+    override fun onStop() {
+        stopped = true
+        super.onStop()
+        // Also cover a navigation transition where the player entry already stopped.
+        if (::sharedViewModel.isInitialized && !isInPictureInPictureMode && !isChangingConfigurations) {
+            sharedViewModel.stopAndResetPlayer()
+        }
+    }
+
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: android.content.res.Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         if (::sharedViewModel.isInitialized) {
             sharedViewModel.isInPipMode = isInPictureInPictureMode
+            if (stopped && !isInPictureInPictureMode) sharedViewModel.stopAndResetPlayer()
+        }
+    }
+
+    private var activityGeneration = -1L
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putLong("mmtv_session_generation", activityGeneration)
+    }
+
+    private val launchTime = SystemClock.elapsedRealtime()
+    private var firstFocus = true
+
+    private fun markStartup(phase: String) {
+        if (Log.isLoggable("MMTVStart", Log.DEBUG)) {
+            Log.d("MMTVStart", "$phase elapsed_ms=${SystemClock.elapsedRealtime() - launchTime}")
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && firstFocus) {
+            firstFocus = false
+            markStartup("window_focus")
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        val splashScreen = installSplashScreen()
-        super.onCreate(savedInstanceState)
-
-        // Initialize CastContext
-        try {
-            com.google.android.gms.cast.framework.CastContext.getSharedInstance(this)
-        } catch (e: Exception) {}
-
+        markStartup("create")
+        installSplashScreen()
+        // Validate saved routes before Android restores them. Cold starts have no
+        // routes to validate and can open encrypted preferences off the UI thread.
+        val restored = savedInstanceState?.let { SessionManager(applicationContext) }
+        if (restored != null) activityGeneration = restored.generation
+        super.onCreate(savedInstanceState?.takeIf {
+            it.getLong("mmtv_session_generation", -1L) == activityGeneration
+        })
         enableEdgeToEdge()
-        
+
+        // Keep the existing splash artwork in a real, focusable app window.
+        val launchView = FrameLayout(this).apply {
+            setBackgroundColor(android.graphics.Color.BLACK)
+            val size = (192 * resources.displayMetrics.density).toInt()
+            addView(ImageView(context).apply { setImageResource(R.drawable.mmtv_icon) },
+                FrameLayout.LayoutParams(size, size, android.view.Gravity.CENTER))
+        }
+        setContentView(launchView)
+        launchView.doOnPreDraw { view ->
+            view.post {
+                if (isFinishing || isDestroyed) return@post
+                markStartup("launch_frame")
+                lifecycleScope.launch {
+                    val session = restored ?: withContext(Dispatchers.IO) { SessionManager(applicationContext) }
+                    activityGeneration = session.generation
+                    markStartup("session_ready")
+                    val database = withContext(Dispatchers.IO) {
+                        MediaDatabase.getDatabase(applicationContext, session.storageSuffix)
+                    }
+                    markStartup("room_ready")
+                    if (isFinishing) return@launch
+                    showContent(session, database, savedInstanceState == null)
+                    window.decorView.doOnPreDraw { markStartup("content_pre_draw") }
+                }
+            }
+        }
+    }
+
+    private fun showContent(sessionManager: SessionManager, database: MediaDatabase, freshStart: Boolean) {
         setContent {
             MMTVTheme {
                 Surface(
@@ -99,12 +182,11 @@ class MainActivity : AppCompatActivity() {
                     color = MaterialTheme.colorScheme.background
                 ) {
                     val context = LocalContext.current
-                    val sessionManager = remember { SessionManager(context) }
-                    val database = remember { MediaDatabase.getDatabase(context) }
                     val tmdbMetadataRepository = remember {
                         TmdbMetadataRepository(
-                            api = TmdbClient.create(BuildConfig.TMDB_READ_TOKEN),
-                            context = context.applicationContext
+                            apiFactory = { TmdbClient.create(BuildConfig.TMDB_READ_TOKEN) },
+                            context = context.applicationContext,
+                            storageSuffix = sessionManager.storageSuffix
                         )
                     }
                     val navController = rememberNavController()
@@ -112,13 +194,17 @@ class MainActivity : AppCompatActivity() {
                     val loginInfo = sessionManager.getLogin()
                     val startDest = remember { if (loginInfo != null) "home" else "login" }
 
+                    val repository = remember(sessionManager) {
+                        MediaRepository(
+                            database.mediaDao(),
+                            context,
+                            sessionManager,
+                            database.catalogProgress
+                        )
+                    }
                     sharedViewModel = viewModel(
                         factory = MediaViewModelFactory(
-                            repository = MediaRepository(
-                                ApiClient.getClient(loginInfo?.first ?: "http://localhost"),
-                                database.mediaDao(),
-                                context
-                            ),
+                            repository = repository,
                             sessionManager = sessionManager,
                             database = database,
                             context = context,
@@ -133,17 +219,10 @@ class MainActivity : AppCompatActivity() {
                     var initialLiveStartToken by remember { mutableIntStateOf(0) }
                     var initialLiveStartState by remember { mutableStateOf<InitialLiveStartState?>(null) }
 
-                    // Network loading and category selection are rendered inside the app.
-                    // Never keep the splash visible while waiting for an empty channel list.
-                    splashScreen.setKeepOnScreenCondition { false }
-
                     LaunchedEffect(Unit) {
                         if (loginInfo != null) {
-                            val (h, u, p) = loginInfo
-                            sharedViewModel.updateRepository(MediaRepository(ApiClient.getClient(h), database.mediaDao(), context))
-                            if (sharedViewModel.uiState.liveStreamsGrouped.isEmpty()) {
-                                sharedViewModel.fetchData(u, p, forceRefresh = false, diagnosticTrigger = "process_startup")
-                            }
+                            val (_, u, p) = loginInfo
+                            sharedViewModel.startCatalog(u, p, freshStart = freshStart)
                             scheduleDataSync(context)
                         }
                     }
@@ -151,15 +230,50 @@ class MainActivity : AppCompatActivity() {
                     Box(modifier = Modifier.fillMaxSize()) {
                         val navBackStackEntry by navController.currentBackStackEntryAsState()
                         val currentRoute = navBackStackEntry?.destination?.route
+                        val sections by sharedViewModel.catalogStatus.collectAsState()
+                        val guide = sharedViewModel.manualGuide.recent()
+                        val demand = sharedViewModel.repository.guideActivity.recent()
+                        val trends = sharedViewModel.trends.recent()
+                        val details = sharedViewModel.detailActivity.recent()
+                        val epg = if (demand == Status.ACTIVE) demand else guide ?: demand
+                        val tmdb = if (details == Status.ACTIVE) details else trends ?: details
+                        var waitSeconds by remember { mutableLongStateOf(0L) }
+                        LaunchedEffect(sections, epg, sharedViewModel.startupError, sharedViewModel.updateStatus, currentRoute) {
+                            val host = loginInfo?.first ?: return@LaunchedEffect
+                            do {
+                                val ms = ProviderTraffic.cooldown(host)
+                                waitSeconds = ms / 1000 + if (ms % 1000 > 0) 1 else 0
+                                if (ms > 0) kotlinx.coroutines.delay(minOf(ms, 1000L))
+                            } while (ms > 0)
+                        }
+                        val syncText = sections.entries.joinToString("\n") { (type, section) ->
+                            val name = when (type) {
+                                MediaType.LIVE -> "Live"
+                                MediaType.MOVIE -> "Filmer"
+                                MediaType.SERIES -> "Serier"
+                            }
+                            "$name  ·  ${section.label(waitSeconds)}"
+                        }
+                        val paused = sections.values.any { it.phase == Phase.PAUSED }
+                        var pauseNotice by remember { mutableStateOf(false) }
+                        LaunchedEffect(paused) {
+                            pauseNotice = paused
+                            if (paused) {
+                                kotlinx.coroutines.delay(3000)
+                                pauseNotice = false
+                            }
+                        }
+                        val incomplete = sections.values.any { it.unfinished }
+                        val syncing = sections.values.any { it.phase == Phase.PROGRESS || it.phase == Phase.QUEUED }
+                        val canRetry = waitSeconds == 0L && !sharedViewModel.isUpdatingBackground && !syncing
                         val showTopBar = currentRoute != "login" && currentRoute != "player/{url}" && currentRoute != "details"
 
                         val topBarHomeFocusRequester = remember { FocusRequester() }
                         val topBarLiveFocusRequester = remember { FocusRequester() }
                         
-                        LaunchedEffect(Unit) {
-                            if (startDest == "home" && sharedViewModel.isTvMode) {
-                                topBarHomeFocusRequester.requestFocus()
-                            }
+                        // Keep this outside the top bar so returning from playback cannot reclaim focus.
+                        var initialHomeFocus by rememberSaveable {
+                            mutableStateOf(freshStart && startDest == "home" && sharedViewModel.isTvMode)
                         }
 
                         var showExitDialog by remember { mutableStateOf(false) }
@@ -186,8 +300,12 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
 
+                        LaunchedEffect(sharedViewModel) {
+                            sharedViewModel.restoreAppUpdate(::handleUpdateResult)
+                        }
+
                         fun startPendingUpdate() {
-                            sharedViewModel.startAppUpdate(context, ::handleUpdateResult)
+                            sharedViewModel.startAppUpdate(::handleUpdateResult)
                         }
 
                         val installPermissionLauncher = rememberLauncherForActivityResult(
@@ -382,7 +500,18 @@ class MainActivity : AppCompatActivity() {
                                         },
                                         searchQuery = sharedViewModel.searchQuery,
                                         onSearchQueryChange = { sharedViewModel.searchQuery = it },
-                                        homeFocusRequester = topBarHomeFocusRequester,
+                                        homeModifier = Modifier
+                                            .focusRequester(topBarHomeFocusRequester)
+                                            .then(if (initialHomeFocus) {
+                                                Modifier.onGloballyPositioned { coordinates ->
+                                                    if (initialHomeFocus && coordinates.isAttached) {
+                                                        initialHomeFocus = false
+                                                        if (navController.currentDestination?.route == "home") {
+                                                            topBarHomeFocusRequester.requestFocus()
+                                                        }
+                                                    }
+                                                }
+                                            } else Modifier),
                                         liveTvFocusRequester = topBarLiveFocusRequester
                                     )
                                 }
@@ -395,22 +524,9 @@ class MainActivity : AppCompatActivity() {
                                     composable("login") {
                                         LoginScreen(
                                             viewModel = sharedViewModel,
-                                            onLogin = { h, u, p ->
-                                                val cleanHost = h.trim()
-                                                val cleanUser = u.trim()
-                                                val cleanPass = p.trim()
-                                                sharedViewModel.updateRepository(MediaRepository(ApiClient.getClient(cleanHost), database.mediaDao(), context))
-                                                
+                                            onLogin = { h, u, p, agent ->
                                                 lifecycleScope.launch {
-                                                    // 1. Kontrollera inloggningen först
-                                                    val loginSuccess = sharedViewModel.login(cleanHost, cleanUser, cleanPass)
-                                                    if (!loginSuccess) return@launch
-
-                                                    navController.navigate("home") {
-                                                        popUpTo("login") { inclusive = true }
-                                                    }
-                                                    scheduleDataSync(context)
-                                                    sharedViewModel.fetchData(cleanUser, cleanPass, forceRefresh = true, diagnosticTrigger = "login")
+                                                    if (sharedViewModel.login(h, u, p, agent)) restartSession()
                                                 }
                                             },
                                             isProvisioning = isProvisioning,
@@ -694,16 +810,13 @@ class MainActivity : AppCompatActivity() {
                                                         val streamUrl = "${h}/series/${u}/${p}/${ep.id}.${ep.containerExtension ?: "mp4"}"
                                                         val encodedUrl = URLEncoder.encode(streamUrl, StandardCharsets.UTF_8.toString())
                                                         
-                                                        // Spara att detta var det senaste avsnittet vi tittade på i denna serie
-                                                        sessionManager.saveLastEpisodeId(media.id, ep.id ?: "0")
-                                                        
                                                         // VIKTIGT: Vi sparar vilket avsnitt som spelas i ViewModel
                                                         // men vi låter selectedMedia vara kvar som serien så att
                                                         // DetailsScreen inte tappar bort sig vid bakåtnavigering.
                                                         sharedViewModel.playingEpisode = ep
                                                         
                                                         if (!resume) {
-                                                            sessionManager.clearPlaybackPosition(ep.id ?: "0")
+                                                            media.playbackKey(ep)?.let(sessionManager::clearPlaybackPosition)
                                                         }
                                                         
                                                         navController.navigate("player/$encodedUrl")
@@ -724,6 +837,8 @@ class MainActivity : AppCompatActivity() {
                                         var useTunneling by remember { mutableStateOf(sessionManager.getUseTunneling()) }
                                         
                                         SettingsScreen(
+                                            syncText = syncText,
+                                            onRetry = if (incomplete && canRetry) sharedViewModel::refreshDataManually else null,
                                             username = loginInfo?.second ?: "Okänd",
                                             host = loginInfo?.first ?: "",
                                             autoPlayEnabled = autoPlayEnabled,
@@ -748,13 +863,22 @@ class MainActivity : AppCompatActivity() {
                                                     .joinToString(" – ")
                                             },
                                             appUpdateError = sharedViewModel.appUpdateError,
-                                            onCheckForUpdate = { sharedViewModel.checkForAppUpdate(context) },
+                                            onCheckForUpdate = { sharedViewModel.checkForAppUpdate() },
                                             onStartUpdate = { startPendingUpdate() },
+                                            session = sessionManager,
+                                            onChangeServer = { server, status, choose ->
+                                                com.example.mmtv.repository.ServerMigration(context.applicationContext, sessionManager, database)
+                                                    .run(server, status, choose, sharedViewModel::stopAndResetPlayer) { unmatched ->
+                                                        val message = if (unmatched == 0) "Serveradressen har ändrats."
+                                                        else "Servern byttes. $unmatched favoriter eller historikposter saknade säker matchning och finns kvar i den gamla kontodatan."
+                                                        android.widget.Toast.makeText(context.applicationContext, message, android.widget.Toast.LENGTH_LONG).show()
+                                                        restartSession()
+                                                    }
+                                            },
                                             onLogout = {
+                                                WorkManager.getInstance(context).cancelUniqueWork("MMTVDataSync")
                                                 sharedViewModel.logout()
-                                                navController.navigate("login") {
-                                                    popUpTo("login") { inclusive = true }
-                                                }
+                                                restartSession()
                                             },
                                             onSelectSyncCategories = { sharedViewModel.openSyncSelection() },
                                             onOpenTvFavorites = { sharedViewModel.openTvFavoritesDialog() },
@@ -854,7 +978,7 @@ class MainActivity : AppCompatActivity() {
                                                     // Behåll selectedMedia (Serien), men uppdatera spelade avsnittet
                                                     sharedViewModel.playingEpisode = ep
                                                     
-                                                    sessionManager.clearPlaybackPosition(ep.id ?: "0")
+                                                    playerMedia?.playbackKey(ep)?.let(sessionManager::clearPlaybackPosition)
                                                     
                                                     navController.navigate("player/$encodedUrl") {
                                                         popUpTo("player/{url}") { inclusive = true }
@@ -931,22 +1055,25 @@ class MainActivity : AppCompatActivity() {
                                     }
                                 }
                                 
-                                if (sharedViewModel.uiState.isLoading && loginInfo != null) {
+                                if (sharedViewModel.uiState.isLoading && loginInfo != null && currentRoute != "player/{url}") {
                                     Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
                                         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
                                             CircularProgressIndicator()
-                                            Text("Hämtar kategorier…", color = Color.White)
-                                            Text("TV, filmer och serier. Ingen innehållssynk startar före ditt val.", color = Color.LightGray)
+                                            Text(if (sessionManager.hasSyncSelection()) "Synkar biblioteket…" else "Hämtar kategorier…", color = Color.White)
+                                            if (syncText.isNotEmpty()) Text(syncText, color = Color.LightGray)
                                         }
                                     }
                                 }
                                 sharedViewModel.startupError?.let { message ->
                                     AlertDialog(
                                         onDismissRequest = { sharedViewModel.dismissStartupError() },
-                                        title = { Text("Kunde inte hämta kategorier") },
-                                        text = { Text(message) },
+                                        title = { Text("Synkroniseringen är ofullständig") },
+                                        text = { Text(listOf(message, syncText).filter { it.isNotBlank() }.joinToString("\n\n")) },
+                                        dismissButton = { TextButton(onClick = sharedViewModel::dismissStartupError) { Text("Stäng") } },
                                         confirmButton = {
-                                            Button(onClick = { sharedViewModel.refreshDataManually() }) { Text("Testa igen") }
+                                            Button(enabled = canRetry, onClick = sharedViewModel::refreshDataManually) {
+                                                Text(if (waitSeconds > 0) "Vänta $waitSeconds s" else "Testa igen")
+                                            }
                                         }
                                     )
                                 }
@@ -959,17 +1086,48 @@ class MainActivity : AppCompatActivity() {
                                     TvFavoritesDialog(sharedViewModel)
                                 }
 
-                                // Overlay for background updates
+                                // Briefly retain terminal states, including fast failures.
+                                var recentCatalog by remember { mutableStateOf(false) }
+                                LaunchedEffect(sections) {
+                                    recentCatalog = sections.isNotEmpty()
+                                    if (!syncing) {
+                                        kotlinx.coroutines.delay(3000)
+                                        recentCatalog = false
+                                    }
+                                }
+                                // Avoid flashing the panel for every channel while scrolling.
+                                var showDemand by remember { mutableStateOf(false) }
+                                LaunchedEffect(demand) {
+                                    if (demand == Status.ACTIVE) {
+                                        kotlinx.coroutines.delay(750)
+                                        showDemand = true
+                                    } else if (demand == null) {
+                                        showDemand = false
+                                    }
+                                }
+                                val player = currentRoute == "player/{url}"
+                                val showPanel = if (player) pauseNotice else
+                                    syncing || recentCatalog || guide != null || showDemand ||
+                                        demand == Status.LIMITED || demand == Status.ERROR ||
+                                        trends != null
+                                val banner = sharedViewModel.updateStatus
                                 AnimatedVisibility(
-                                    visible = sharedViewModel.updateStatus != null,
+                                    visible = (showPanel || banner != null) && !sharedViewModel.isInPipMode &&
+                                        !sharedViewModel.uiState.isLoading && currentRoute != "login",
                                     enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
                                     exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
                                     modifier = Modifier
                                         .align(Alignment.BottomStart)
                                         .padding(16.dp)
                                 ) {
-                                    val statusText = sharedViewModel.updateStatus ?: ""
-                                    val isProgress = statusText.startsWith("Uppdaterar") || 
+                                    var lastPanel by remember { mutableStateOf(showPanel) }
+                                    if (showPanel || banner != null) SideEffect { lastPanel = showPanel }
+                                    if (showPanel || (banner == null && lastPanel)) {
+                                        SyncPanel(sections, waitSeconds, epg, tmdb)
+                                        return@AnimatedVisibility
+                                    }
+                                    val statusText = banner.orEmpty()
+                                    val isProgress = syncing || statusText.startsWith("Uppdaterar") ||
                                                     statusText.startsWith("Synkar") || 
                                                     statusText.startsWith("Hämtar") || 
                                                     statusText.startsWith("Kollar") || 
@@ -993,7 +1151,7 @@ class MainActivity : AppCompatActivity() {
                                                     strokeWidth = 2.dp,
                                                     color = MaterialTheme.colorScheme.primary
                                                 )
-                                            } else {
+                                            } else if (!incomplete && sharedViewModel.startupError == null) {
                                                 Icon(
                                                     imageVector = Icons.Default.CheckCircle,
                                                     contentDescription = null,
@@ -1018,6 +1176,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // Discard the navigation stack and all activity-scoped catalog/player state.
+    private fun restartSession() {
+        startActivity(Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+        })
+    }
+
     private fun scheduleDataSync(context: android.content.Context) {
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -1025,6 +1190,7 @@ class MainActivity : AppCompatActivity() {
             .build()
 
         val syncRequest = PeriodicWorkRequestBuilder<DataSyncWorker>(12, TimeUnit.HOURS)
+            .setInitialDelay(1, TimeUnit.HOURS)
             .setConstraints(constraints)
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.MINUTES)
             .build()
@@ -1048,7 +1214,7 @@ class MainActivity : AppCompatActivity() {
         // Ett klick på den kanal som redan spelas ska aldrig skapa en ny player-route.
         // Det skulle annars starta om strömmen trots att bilden redan visas.
         val current = viewModel.selectedMedia
-        if (current?.id == media.id && current?.type == media.type &&
+        if (ProviderTraffic.playing() && current?.id == media.id && current.type == media.type &&
             navController.currentDestination?.route?.startsWith("player/") == true
         ) {
             return
@@ -1069,7 +1235,7 @@ class MainActivity : AppCompatActivity() {
         val encodedUrl = URLEncoder.encode(streamUrl, StandardCharsets.UTF_8.toString())
         
         if (!resume && media.type != MediaType.LIVE) {
-            sessionManager.clearPlaybackPosition(media.id.toString())
+            media.playbackKey()?.let(sessionManager::clearPlaybackPosition)
         }
 
         navController.navigate("player/$encodedUrl") {

@@ -40,6 +40,7 @@ import com.example.mmtv.api.SessionManager
 import com.example.mmtv.model.Episode
 import com.example.mmtv.model.DetailMetadata
 import com.example.mmtv.model.MediaSource
+import com.example.mmtv.model.playbackKey
 import com.example.mmtv.model.MediaType
 import com.example.mmtv.model.mergeDetailMetadata
 import kotlinx.coroutines.launch
@@ -87,7 +88,9 @@ fun DetailsScreen(
     val seriesInfo = viewModel.selectedSeriesInfo
     val movieInfo = viewModel.selectedMovieInfo
     val tmdbMetadata = viewModel.tmdbDetailMetadataFor(media.type, media.id)
-    val lastWatchedEpId = remember(media.id) { sessionManager.getLastEpisodeId(media.id) }
+    val lastWatchedEpId = remember(media, seriesInfo) {
+        sessionManager.getLastEpisodeId(media, seriesInfo?.episodes.orEmpty().values.flatten())
+    }
 
     val continueData = remember(seriesInfo, lastWatchedEpId) {
         if (!isSeries || seriesInfo?.episodes == null || seriesInfo.episodes.isEmpty()) return@remember null
@@ -206,7 +209,7 @@ fun DetailsScreen(
         if (isSeries) {
             // Nollställ vald säsong och hämta ny info
             selectedSeason = null
-            viewModel.loadSeriesInfo(media.id)
+            viewModel.loadSeriesInfo(media)
         } else if (media.type == MediaType.MOVIE) {
             viewModel.loadMovieInfo(media.id)
         }
@@ -398,7 +401,7 @@ fun DetailsScreen(
                                     var playBtnFocus by remember { mutableStateOf(false) }
                                     Button(
                                         onClick = {
-                                            val pos = sessionManager.getPlaybackPosition(media.id.toString())
+                                            val pos = media.playbackKey()?.let(sessionManager::getPlaybackPosition) ?: 0L
                                             if (pos > 10000) {
                                                 showResumeDialog = ResumeData(media, null, pos)
                                             } else {
@@ -435,7 +438,7 @@ fun DetailsScreen(
                                     var playBtnFocus by remember { mutableStateOf(false) }
                                     Button(
                                         onClick = {
-                                            val pos = sessionManager.getPlaybackPosition(ep.id ?: "0")
+                                            val pos = media.playbackKey(ep)?.let(sessionManager::getPlaybackPosition) ?: 0L
                                             if (pos > 10000) {
                                                 showResumeDialog = ResumeData(null, ep, pos)
                                             } else {
@@ -599,7 +602,7 @@ fun DetailsScreen(
                         // Avsnitt för vald säsong
                         val episodes = seriesInfo.episodes[selectedSeason] ?: emptyList()
                         itemsIndexed(episodes, key = { index, episode -> episode.id ?: "episode_$index" }) { index, episode ->
-                            val episodeId = episode.id
+                            val episodeId = media.playbackKey(episode)
                             val position = episodeId?.let(sessionManager::getPlaybackPosition) ?: 0L
                             val duration = episodeId?.let(sessionManager::getPlaybackDuration) ?: 0L
                             EpisodeItem(
@@ -607,7 +610,7 @@ fun DetailsScreen(
                                 episodeNumber = episode.episodeNumber ?: (index + 1),
                                 progress = episodeWatchProgress(position, duration, episode.info?.duration)
                             ) {
-                                val pos = sessionManager.getPlaybackPosition(episode.id ?: "0")
+                                val pos = episodeId?.let(sessionManager::getPlaybackPosition) ?: 0L
                                 if (pos > 10000) {
                                     showResumeDialog = ResumeData(null, episode, pos)
                                 } else {

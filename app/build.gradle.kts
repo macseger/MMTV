@@ -17,7 +17,7 @@ val tmdbReadToken = localProperties.getProperty("TMDB_READ_TOKEN").orEmpty()
 fun String.asBuildConfigString(): String =
     "\"${replace("\\", "\\\\").replace("\"", "\\\"")}\""
 
-val appVersionName = "6.4"
+val appVersionName = "6.5"
 val releaseSigningEnvironment = mapOf(
     "MMTV_KEYSTORE_PATH" to System.getenv("MMTV_KEYSTORE_PATH"),
     "MMTV_KEYSTORE_PASSWORD" to System.getenv("MMTV_KEYSTORE_PASSWORD"),
@@ -36,7 +36,7 @@ android {
         applicationId = "com.example.mmtv"
         minSdk = 26
         targetSdk = 35
-        versionCode = 24
+        versionCode = 25
         versionName = appVersionName
         buildConfigField("String", "TMDB_READ_TOKEN", tmdbReadToken.asBuildConfigString())
 
@@ -124,6 +124,7 @@ dependencies {
     implementation(libs.retrofit.gson)
 
     implementation(libs.media3.exoplayer)
+    implementation(libs.media3.okhttp)
     implementation(libs.media3.ui)
     implementation(libs.media3.session)
 
@@ -142,6 +143,8 @@ dependencies {
     ksp(libs.room.compiler)
 
     testImplementation(libs.junit)
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+    testImplementation("org.xerial:sqlite-jdbc:3.41.2.2")
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(platform(libs.androidx.compose.bom))

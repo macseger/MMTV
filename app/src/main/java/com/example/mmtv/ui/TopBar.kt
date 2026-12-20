@@ -33,7 +33,7 @@ fun TopBar(
     onSearchQueryChange: (String) -> Unit,
     onLiveTvClick: () -> Unit = { onNavigate("live") },
     modifier: Modifier = Modifier,
-    homeFocusRequester: FocusRequester? = null,
+    homeModifier: Modifier = Modifier,
     liveTvFocusRequester: FocusRequester? = null
 ) {
     var focusedItem by remember { mutableStateOf<String?>(null) }
@@ -81,7 +81,7 @@ fun TopBar(
                     title = "HEM", 
                     icon = Icons.Default.Home, 
                     isFocusedManually = focusedItem == "home",
-                    modifier = if (homeFocusRequester != null) Modifier.focusRequester(homeFocusRequester) else Modifier
+                    modifier = homeModifier
                 ) {
                     focusedItem = "home"
                     onNavigate("home")

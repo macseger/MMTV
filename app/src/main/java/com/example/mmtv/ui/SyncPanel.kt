@@ -1,5 +1,6 @@
 package com.example.mmtv.ui
 
+import android.os.SystemClock
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -14,6 +15,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.mmtv.BuildConfig
 import com.example.mmtv.api.NetworkDiagnostics.Phase
 import com.example.mmtv.model.MediaType
 import com.example.mmtv.repository.CatalogProgress.Section
@@ -48,7 +50,67 @@ internal fun SyncPanel(sections: Map<MediaType, Section>, wait: Long, guide: Sta
             CatalogLine(Icons.Default.Movie, "Filmer", sections[MediaType.MOVIE], wait)
             CatalogLine(Icons.Default.VideoLibrary, "Serier", sections[MediaType.SERIES], wait)
             ActivityLine(Icons.Default.Schedule, "TV-guide (EPG)", guide, "Vid behov", wait)
-            ActivityLine(Icons.Default.Image, "TMDB", tmdb, "Vilande", 0)
+            if (!BuildConfig.IS_DEV) ActivityLine(Icons.Default.Image, "TMDB", tmdb, "Vilande", 0)
+        }
+    }
+}
+
+private const val NOTICE_MS = 5_000L
+
+@Composable
+internal fun TmdbNotice(activity: SyncActivity, hidden: Boolean, modifier: Modifier) {
+    val event by activity.state.collectAsState()
+    val status = event?.status
+    var startedAt by remember(activity) { mutableStateOf<Long?>(null) }
+    var previous by remember(activity) { mutableStateOf<Status?>(null) }
+    var notice by remember(activity) { mutableStateOf<Status?>(null) }
+
+    // One ACTIVE period covers both trend lists. Never replay a retained result
+    // or resume an interrupted notice when leaving the player.
+    LaunchedEffect(activity, status, hidden) {
+        val changed = previous != status
+        previous = status
+        if (hidden || !changed) {
+            startedAt = null
+            notice = null
+            return@LaunchedEffect
+        }
+        when (status) {
+            Status.ACTIVE -> {
+                startedAt = SystemClock.elapsedRealtime()
+                notice = Status.ACTIVE
+            }
+            Status.COMPLETE -> {
+                val start = startedAt ?: return@LaunchedEffect
+                startedAt = null
+                // Fast syncs still get two full, non-overlapping display periods.
+                delay((NOTICE_MS - (SystemClock.elapsedRealtime() - start)).coerceAtLeast(0L))
+                notice = Status.COMPLETE
+            }
+            else -> {
+                startedAt = null
+                notice = null
+                return@LaunchedEffect
+            }
+        }
+        delay(NOTICE_MS)
+        notice = null
+    }
+
+    if (hidden || notice == null) return
+    val complete = notice == Status.COMPLETE
+    Surface(modifier, color = Color(0xD914181E), shape = RoundedCornerShape(12.dp)) {
+        Row(Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Icon(if (complete) Icons.Default.CheckCircle else Icons.Default.Sync,
+                null, Modifier.size(18.dp), tint = green)
+            Text(
+                if (complete) "TMDB-informationen är uppdaterad"
+                else "TMDB-information uppdateras i bakgrunden",
+                color = Color(0xFFE0E6ED), fontSize = 12.sp, lineHeight = 16.sp,
+                fontWeight = FontWeight.Medium
+            )
         }
     }
 }

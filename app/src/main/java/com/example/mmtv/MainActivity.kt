@@ -233,8 +233,8 @@ class MainActivity : AppCompatActivity() {
                         val sections by sharedViewModel.catalogStatus.collectAsState()
                         val guide = sharedViewModel.manualGuide.recent()
                         val demand = sharedViewModel.repository.guideActivity.recent()
-                        val trends = sharedViewModel.trends.recent()
-                        val details = sharedViewModel.detailActivity.recent()
+                        val trends = if (BuildConfig.IS_DEV) null else sharedViewModel.trends.recent()
+                        val details = if (BuildConfig.IS_DEV) null else sharedViewModel.detailActivity.recent()
                         val epg = if (demand == Status.ACTIVE) demand else guide ?: demand
                         val tmdb = if (details == Status.ACTIVE) details else trends ?: details
                         var waitSeconds by remember { mutableLongStateOf(0L) }
@@ -1109,6 +1109,13 @@ class MainActivity : AppCompatActivity() {
                                     }
                                 }
                                 val player = currentRoute == "player/{url}"
+                                if (BuildConfig.IS_DEV) {
+                                    TmdbNotice(
+                                        activity = sharedViewModel.trends,
+                                        hidden = player || sharedViewModel.isInPipMode || currentRoute == "login",
+                                        modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp)
+                                    )
+                                }
                                 val showPanel = if (player) pauseNotice else
                                     syncing || recentCatalog || guide != null || showDemand ||
                                         demand == Status.LIMITED || demand == Status.ERROR ||

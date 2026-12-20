@@ -1181,7 +1181,8 @@ class MediaViewModel(
                 // Explicit refresh bypasses cache. Saving a selection reuses the picker response.
 
                 val manual = forceRefresh && !resuming && !sessionManager.isSyncSelectionPending()
-                if (diagnosticTrigger == "process_startup" && !resuming &&
+                // Dev uses the normal per-category checkpoints even after process death.
+                if (!BuildConfig.IS_DEV && diagnosticTrigger == "process_startup" && !resuming &&
                     !sessionManager.isSyncSelectionPending() && sessionManager.getSyncCategories(MediaType.LIVE).isNotEmpty() &&
                     !_repository.needsSync(MediaType.LIVE)) {
                     sessionManager.requestRefresh(listOf(MediaType.LIVE))

@@ -452,6 +452,9 @@ class MainActivity : AppCompatActivity() {
                             topBar = {
                                 if (showTopBar) {
                                     TopBar(
+                                        onRefreshTv = if (BuildConfig.IS_DEV && currentRoute == "home") {
+                                            sharedViewModel::refreshTvChannels
+                                        } else null,
                                         onNavigate = { dest -> 
                                             if (dest == "home" || dest == "live" || dest == "movies" || dest == "series") {
                                                 explicitSectionRoute = dest

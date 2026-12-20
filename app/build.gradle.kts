@@ -17,6 +17,7 @@ val tmdbReadToken = localProperties.getProperty("TMDB_READ_TOKEN").orEmpty()
 fun String.asBuildConfigString(): String =
     "\"${replace("\\", "\\\\").replace("\"", "\\\"")}\""
 
+val devKeys = File(System.getProperty("user.home"), ".local/share/mmtv-dev")
 val appVersionName = "6.5"
 val releaseSigningEnvironment = mapOf(
     "MMTV_KEYSTORE_PATH" to System.getenv("MMTV_KEYSTORE_PATH"),
@@ -36,6 +37,7 @@ android {
         applicationId = "com.example.mmtv"
         minSdk = 26
         targetSdk = 35
+        buildConfigField("boolean", "IS_DEV", "false")
         versionCode = 25
         versionName = appVersionName
         buildConfigField("String", "TMDB_READ_TOKEN", tmdbReadToken.asBuildConfigString())
@@ -44,6 +46,14 @@ android {
     }
 
     signingConfigs {
+        create("dev") {
+            storeFile = devKeys.resolve("dev.p12")
+            storeType = "PKCS12"
+            keyAlias = "mmtv-dev"
+            val password = devKeys.resolve("password").takeIf { it.isFile }?.readText()?.trim()
+            storePassword = password
+            keyPassword = password
+        }
         create("release") {
             if (missingReleaseSigningVariables.isEmpty()) {
                 storeFile = file(releaseSigningEnvironment.getValue("MMTV_KEYSTORE_PATH")!!)
@@ -64,13 +74,21 @@ android {
                 "proguard-rules.pro"
             )
         }
+        create("dev") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".dev"
+            signingConfig = signingConfigs.getByName("dev")
+            matchingFallbacks += "release"
+            buildConfigField("boolean", "IS_DEV", "true")
+        }
     }
 
     // Modernare sätt att sätta namnet på den färdiga APK:n (ersätter applicationVariants)
     androidComponents {
         onVariants { variant ->
             variant.outputs.forEach { output ->
-                output.outputFileName.set("MMTV-v${appVersionName}.apk")
+                val name = if (variant.buildType == "dev") "MMTV-Dev" else "MMTV"
+                output.outputFileName.set("$name-v${appVersionName}.apk")
             }
         }
     }

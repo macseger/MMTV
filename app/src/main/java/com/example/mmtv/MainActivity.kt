@@ -121,7 +121,7 @@ class MainActivity : AppCompatActivity() {
     private var firstFocus = true
 
     private fun markStartup(phase: String) {
-        if (Log.isLoggable("MMTVStart", Log.DEBUG)) {
+        if (BuildConfig.IS_DEV || Log.isLoggable("MMTVStart", Log.DEBUG)) {
             Log.d("MMTVStart", "$phase elapsed_ms=${SystemClock.elapsedRealtime() - launchTime}")
         }
     }
@@ -311,7 +311,7 @@ class MainActivity : AppCompatActivity() {
                         val installPermissionLauncher = rememberLauncherForActivityResult(
                             ActivityResultContracts.StartActivityForResult()
                         ) {
-                            if (waitingForInstallPermission) {
+                            if (!BuildConfig.IS_DEV && waitingForInstallPermission) {
                                 waitingForInstallPermission = false
                                 if (UpdateManager(context).canRequestPackageInstalls()) {
                                     startPendingUpdate()

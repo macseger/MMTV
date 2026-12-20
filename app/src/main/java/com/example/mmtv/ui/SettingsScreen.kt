@@ -364,7 +364,7 @@ internal fun SettingsScreen(
                 )
             }
 
-            item {
+            if (!BuildConfig.IS_DEV) item {
                 val title = when {
                     appUpdateVersion != null -> "Uppdatering tillgänglig: $appUpdateVersion"
                     isAppUpToDate -> "Du har senaste versionen"

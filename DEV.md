@@ -65,3 +65,53 @@ adb -s "$tv" shell 'sha256sum "$(pm path com.example.mmtv.dev | head -n 1 | cut 
 Uppdateringen behåller befintliga Dev-data. APK:n innehåller ingen kopia
 av appdata. Om Android nekar en nedgradering eller signaturen skiljer sig,
 avbryt och behåll den installerade appen och dess data.
+
+## Feature Complete 6.5 – fryst releasekandidat
+
+Marcus har godkänt 01–08 på Toshiba. Feature Freeze gäller. Inga nya funktioner.
+Taggen omfattar kodcommitten nedan och en efterföljande ändring enbart i DEV.md.
+
+| Återställningspunkt | Värde |
+| --- | --- |
+| Gren | `dev-experimental` |
+| Tagg | `dev-6.5-feature-complete` |
+| Kodcommit | `7ecb18e9760788caa0253d5315b8f53ae005dd5a` |
+| Lokal APK på mac5 | `~/MMTV-Dev-6.5-Feature-Complete.apk` |
+| SHA-256 verifierad mot Toshiba | `8389f14104adb3fe6631bf74c79e665d00600ad1f3871e39b9bb86605187bd20` |
+
+### Godkända förbättringar
+
+| Nr | Funktion |
+| --- | --- |
+| 01 | Genväg på startsidan till den befintliga manuella Live-TV-uppdateringen när utrymmet räcker. |
+| 02 | Separata TMDB-notiser vid start och lyckat slut av större synk, utanför uppspelning. |
+| 03 | Behovsstyrd livesynk även vid kallstart med bibehållen förstasynk och återupptagning. |
+| 04 | Moderniserade inställningar och dialoger med kategorier, TV-fokus och mobilanpassning. |
+| 05 | Bild och videokvalitet visar diagnostik för källa, skärm, HDR och avkodning. |
+| 06 | Bildinfo för Live-TV, film och serier med bilddata, överföringshastighet och uppspelningsstatistik. |
+| 07 | Cinema Edition med kompakta ikonknappar, Play/Paus, Nästa avsnitt när tillgängligt, fokusförklaringar och valbar automatisk paus. Korrigerad laddningsring vid spolning, bredbildsklassning och stabil hastighetsvisning. |
+| 08 | Svensk EPG kompletterar aktuella luckor med leverantörens program först. Separat HTTPS-klient, IPv4-prioritet, samordnad 24-timmarscache per konto och lokal diagnostik via MMTVSwedishEPG. |
+
+Bildexperimenten ingår inte. Cinema Stable finns kvar som separat återställningspunkt.
+
+### Återställ Feature Complete
+
+Hämta koden i en separat arbetskopia från projektroten.
+
+```bash
+git fetch origin tag dev-6.5-feature-complete &&
+git diff --exit-code 7ecb18e9760788caa0253d5315b8f53ae005dd5a dev-6.5-feature-complete -- . ':(exclude)DEV.md' &&
+git worktree add --detach ../MMTV-Feature-Complete dev-6.5-feature-complete
+```
+
+Kör följande endast vid återställning av Dev på Toshiba. APK:n ligger utanför Git.
+Uppdateringen behåller appdata. Avbryt vid fel utan att avinstallera eller rensa data.
+
+```bash
+apk="$HOME/MMTV-Dev-6.5-Feature-Complete.apk"
+tv=192.168.68.61:5555
+sha=8389f14104adb3fe6631bf74c79e665d00600ad1f3871e39b9bb86605187bd20
+printf '%s  %s\n' "$sha" "$apk" | sha256sum --check - &&
+adb -s "$tv" install --no-incremental -r "$apk" &&
+adb -s "$tv" shell 'sha256sum "$(pm path com.example.mmtv.dev | head -n 1 | cut -d: -f2)"' | grep -F "$sha"
+```

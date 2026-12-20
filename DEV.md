@@ -22,3 +22,46 @@ Dev ärver releaseinställningarna och har egen Android-sandlåda via
 OTA är avstängt. Starttider loggas lokalt med taggen `MMTVStart`.
 För enbart starttider, kör `./dev.sh logs | grep --line-buffered MMTVStart`.
 Fönsterfokus och första layout av innehållet mäts separat.
+
+## Återställ Cinema Edition 6.5
+
+Marcus har godkänt förbättringarna till och med 07 på Toshiba. Taggen pekar på
+källkoden. Den här dokumentationen tillkom i nästa commit.
+
+| Återställningspunkt | Värde |
+| --- | --- |
+| Gren | `dev-experimental` |
+| Tagg | `dev-6.5-cinema-stable` |
+| Kodcommit | `783d2db574e4858ddc76630a0b011114f04a7eb8` |
+| Lokal APK på mac5 | `~/MMTV-Dev-6.5-Cinema-Stable.apk` |
+| SHA-256 | `a0a052a5e3c18b05eb4d0169fec3f440e6a6c83fe0b7ae6777e556a1d9b05dec` |
+
+### Återställ källkoden
+
+Kör från projektroten. Detta skapar en separat arbetskopia i en ny katalog
+och lämnar pågående experiment orörda.
+
+```bash
+git fetch origin tag dev-6.5-cinema-stable &&
+test "$(git rev-parse 'dev-6.5-cinema-stable^{commit}')" = 783d2db574e4858ddc76630a0b011114f04a7eb8 &&
+git worktree add --detach ../MMTV-Cinema-Stable dev-6.5-cinema-stable
+```
+
+### Återställ exakt samma Dev-app
+
+APK:n finns lokalt på mac5 och ingår inte i Git. Dess SHA-256 har verifierats
+mot den installerade Dev-appen på Toshiba. Använd den sparade filen för att
+återställa appen utan ombyggnad. Kör följande endast vid återställning.
+
+```bash
+apk="$HOME/MMTV-Dev-6.5-Cinema-Stable.apk"
+tv=192.168.68.61:5555
+sha=a0a052a5e3c18b05eb4d0169fec3f440e6a6c83fe0b7ae6777e556a1d9b05dec
+printf '%s  %s\n' "$sha" "$apk" | sha256sum --check - &&
+adb -s "$tv" install --no-incremental -r "$apk" &&
+adb -s "$tv" shell 'sha256sum "$(pm path com.example.mmtv.dev | head -n 1 | cut -d: -f2)"' | grep -F "$sha"
+```
+
+Uppdateringen behåller befintliga Dev-data. APK:n innehåller ingen kopia
+av appdata. Om Android nekar en nedgradering eller signaturen skiljer sig,
+avbryt och behåll den installerade appen och dess data.

@@ -48,6 +48,8 @@ internal class VideoDiagnostics {
         private var shown: Format? = null
         private var checkedOutput: android.media.MediaFormat? = null
 
+        fun current(): VideoSample? = if (rendered && shown != null) last else null
+
         fun metadata(format: Format, output: android.media.MediaFormat?) {
             if (output == null || checkedOutput === output) return
             checkedOutput = output
@@ -136,10 +138,10 @@ internal class VideoDiagnostics {
     }
 }
 
-private data class ScreenMode(val size: String, val refresh: Float, val hdr: String)
+internal data class ScreenMode(val size: String, val refresh: Float, val hdr: String)
 
 @Suppress("DEPRECATION")
-private fun Display.readMode(): ScreenMode? {
+internal fun Display.readMode(): ScreenMode? {
     if (!isValid) return null
     val current = mode
     val types = if (Build.VERSION.SDK_INT >= 34) current.supportedHdrTypes
@@ -175,16 +177,14 @@ private fun screenMode(): ScreenMode? {
     return screen
 }
 
-private fun Float.rate(unit: String) = String.format(Locale.forLanguageTag("sv-SE"), "%.2f %s", this, unit)
-private fun Boolean.answer() = if (this) "Ja" else "Nej"
+internal fun Float.rate(unit: String) = String.format(Locale.forLanguageTag("sv-SE"), "%.2f %s", this, unit)
+internal fun Boolean.answer() = if (this) "Ja" else "Nej"
 
 @Composable
-internal fun VideoDiagnosticsPanel(diagnostics: VideoDiagnostics) {
-    val video = diagnostics.last
-    val screen = screenMode()
-    val hardware by produceState<Boolean?>(null, video?.decoder) {
+internal fun decoderHardware(decoder: String?): Boolean? {
+    val hardware by produceState<Boolean?>(null, decoder) {
         value = null
-        val name = video?.decoder ?: return@produceState
+        val name = decoder ?: return@produceState
         if (Build.VERSION.SDK_INT >= 29) value = withContext(Dispatchers.IO) {
             runCatching {
                 MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
@@ -193,6 +193,14 @@ internal fun VideoDiagnosticsPanel(diagnostics: VideoDiagnostics) {
             }.getOrNull()
         }
     }
+    return hardware
+}
+
+@Composable
+internal fun VideoDiagnosticsPanel(diagnostics: VideoDiagnostics) {
+    val video = diagnostics.last
+    val screen = screenMode()
+    val hardware = decoderHardware(video?.decoder)
     Text("Videodata gäller senaste uppspelningen i denna session. Skärmläget avläses nu.",
         color = SettingsMuted, style = MaterialTheme.typography.bodySmall)
     VideoCard("Videokälla",

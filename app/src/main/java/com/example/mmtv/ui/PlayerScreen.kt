@@ -14,6 +14,9 @@ import androidx.annotation.OptIn
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import com.example.mmtv.BuildConfig
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -170,6 +173,9 @@ fun PlayerScreen(
     var startedAt by remember(owner) { mutableStateOf<Long?>(null) }
     var showIntroDetails by remember(owner) { mutableStateOf(false) }
     var speed by remember(owner) { mutableStateOf<PlaybackTraffic.Sample?>(null) }
+    var pictureOpen by remember(owner) { mutableStateOf(false) }
+    var returningToPicture by remember(owner) { mutableStateOf(false) }
+    val pictureFocus = remember { FocusRequester() }
     val detailsVisible = active && startedAt != null && (showPlaybackDetails || showIntroDetails)
     LaunchedEffect(owner, active, startedAt) {
         val start = startedAt ?: return@LaunchedEffect
@@ -179,7 +185,7 @@ fun PlayerScreen(
             val nextUpdate = PlaybackTraffic.nextUpdateMs(elapsed, showPlaybackDetails)
             if (nextUpdate == 0L) {
                 showIntroDetails = false
-                owner.stop()
+                if (!BuildConfig.IS_DEV) owner.stop()
                 break
             }
             speed = owner.sample()
@@ -241,7 +247,7 @@ fun PlayerScreen(
         isTimelinePlayback &&
         !isActualLiveRoute &&
         (!isCatchupPlayback || isCurrentMediaSeekable) &&
-        (showSeekFeedback || !isPlaying) &&
+        (showSeekFeedback || !isPlaying || pictureOpen || returningToPicture) &&
         !vodControlsDismissed
 
     var seekMessage by remember { mutableStateOf("") }
@@ -290,7 +296,7 @@ fun PlayerScreen(
         infoJob?.cancel()
         infoJob = scope.launch {
             delay(5000)
-            if (overlayState == OverlayState.QUICK_INFO) {
+            if (!pictureOpen && overlayState == OverlayState.QUICK_INFO) {
                 overlayState = OverlayState.NONE
             }
         }
@@ -448,6 +454,24 @@ fun PlayerScreen(
     // --- HELPER FUNCTIONS ---
     fun FocusRequester.safeFocus() {
         runCatching { this.requestFocus() }
+    }
+
+    val openPicture: (() -> Unit)? = if (BuildConfig.IS_DEV) ({
+        infoJob?.cancel()
+        pictureOpen = true
+    }) else null
+
+    LaunchedEffect(returningToPicture) {
+        if (returningToPicture) {
+            pictureFocus.safeFocus()
+            if (isQuickInfoVisible) resetAutoHideTimer()
+            else if (isPlaying) {
+                showSeekFeedback = true
+                seekJob?.cancel()
+                seekJob = scope.launch { delay(3000); showSeekFeedback = false }
+            }
+            returningToPicture = false
+        }
     }
 
     fun closeVodControlsAndResume() {
@@ -1340,6 +1364,8 @@ fun PlayerScreen(
             modifier = Modifier.fillMaxSize()
         ) {
             VodControlOverlay(
+                pictureFocus = pictureFocus,
+                onPicture = if (isCatchupPlayback) null else openPicture,
                 title = presentationTitle,
                 poster = presentationPoster,
                 rating = presentationRating,
@@ -1497,6 +1523,8 @@ fun PlayerScreen(
         if (isQuickInfoVisible && media != null) {
             Box(modifier = Modifier.align(Alignment.BottomCenter)) {
                 QuickInfoOverlay(
+                    pictureFocus = pictureFocus,
+                    onPicture = openPicture,
                     media = media,
                     viewModel = viewModel,
                     categories = categories,
@@ -1704,12 +1732,20 @@ fun PlayerScreen(
                 }
             }
         }
+        if (pictureOpen && diagnostics != null) {
+            PictureDialog(exoPlayer, diagnostics, { if (detailsVisible) speed else owner.sample() }) {
+                pictureOpen = false
+                returningToPicture = true
+            }
+        }
     }
 }
 }
 
 @Composable
 fun VodControlOverlay(
+    pictureFocus: FocusRequester,
+    onPicture: (() -> Unit)?,
     title: String?,
     poster: String?,
     rating: String?,
@@ -1936,7 +1972,8 @@ fun VodControlOverlay(
 
             var continueWatchingFocused by remember { mutableStateOf(false) }
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth()
+                    .then(if (onPicture != null) Modifier.horizontalScroll(rememberScrollState()) else Modifier),
                 horizontalArrangement = Arrangement.Start,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -2151,6 +2188,8 @@ fun VodControlOverlay(
                                     KeyEvent.KEYCODE_DPAD_RIGHT -> {
                                         if (onPlayNext != null) {
                                             if (it.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) nextControlFocusRequester.requestFocus()
+                                        } else if (onPicture != null && it.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) {
+                                            pictureFocus.requestFocus()
                                         }
                                         true
                                     }
@@ -2198,7 +2237,10 @@ fun VodControlOverlay(
                                             if (it.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) resizeModeFocusRequester.requestFocus()
                                             true
                                         }
-                                        KeyEvent.KEYCODE_DPAD_RIGHT -> true
+                                        KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                                            if (onPicture != null && it.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) pictureFocus.requestFocus()
+                                            true
+                                        }
                                         else -> false
                                     }
                                 },
@@ -2222,6 +2264,11 @@ fun VodControlOverlay(
                             }
                         }
                     }
+                if (onPicture != null) {
+                    Spacer(Modifier.width(8.dp))
+                    PictureButton(pictureFocus, timelineFocusRequester,
+                        if (onPlayNext != null) nextControlFocusRequester else resizeModeFocusRequester, onPicture)
+                }
             }
         }
     }

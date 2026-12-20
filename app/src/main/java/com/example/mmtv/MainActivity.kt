@@ -840,6 +840,7 @@ class MainActivity : AppCompatActivity() {
                                         var useTunneling by remember { mutableStateOf(sessionManager.getUseTunneling()) }
                                         
                                         SettingsScreen(
+                                            videoDiagnostics = sharedViewModel.videoDiagnostics,
                                             syncText = syncText,
                                             onRetry = if (incomplete && canRetry) sharedViewModel::refreshDataManually else null,
                                             username = loginInfo?.second ?: "Okänd",

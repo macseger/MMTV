@@ -186,11 +186,19 @@ fun PlayerScreen(
             delay(nextUpdate)
         }
     }
+    val diagnostics = remember(exoPlayer, url) {
+        if (com.example.mmtv.BuildConfig.IS_DEV) viewModel.videoDiagnostics.Observer(exoPlayer) else null
+    }
+    DisposableEffect(exoPlayer, diagnostics) {
+        diagnostics?.let(exoPlayer::addAnalyticsListener)
+        onDispose { diagnostics?.let(exoPlayer::removeAnalyticsListener) }
+    }
     val frameRateEstimator = remember(url) { FrameRateEstimator() }
     var measuredFps by remember(url) { mutableStateOf<Float?>(null) }
     var detailVideoFormat by remember(url) { mutableStateOf<Format?>(null) }
     DisposableEffect(exoPlayer, url, detailsVisible) {
-        val frameListener = VideoFrameMetadataListener { presentationTimeUs, _, _, _ ->
+        val frameListener = VideoFrameMetadataListener { presentationTimeUs, _, format, output ->
+            diagnostics?.metadata(format, output)
             frameRateEstimator.addFrame(presentationTimeUs)
         }
         if (detailsVisible) {
@@ -207,6 +215,7 @@ fun PlayerScreen(
             while (true) {
                 detailVideoFormat = exoPlayer.videoFormat
                 measuredFps = frameRateEstimator.framesPerSecond()
+                diagnostics?.supplement(detailVideoFormat, measuredFps)
                 delay(500)
             }
         }

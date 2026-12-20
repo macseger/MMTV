@@ -122,6 +122,7 @@ class MediaViewModel(
 
     }
 
+    internal val videoDiagnostics = VideoDiagnostics()
     private val playerFactory = MmtvPlayer(context)
     var exoPlayer: ExoPlayer? = null
         private set

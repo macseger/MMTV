@@ -903,8 +903,8 @@ class MainActivity : AppCompatActivity() {
                                             onToggleExternalEpg = { enabled ->
                                                 useExternalEpg = enabled
                                                 sessionManager.setUseExternalSwedishEpg(enabled)
-                                                // Uppdatera tablåerna direkt för att reflektera ändringen (lägg till eller ta bort extern EPG)
-                                                sharedViewModel.refreshEpgOnly()
+                                                if (BuildConfig.IS_DEV) sharedViewModel.swedishGuideChanged(enabled)
+                                                else sharedViewModel.refreshEpgOnly()
                                             },
                                             onToggleTunneling = { enabled ->
                                                 useTunneling = enabled

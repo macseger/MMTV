@@ -1757,6 +1757,19 @@ class MediaViewModel(
     val detailActivity = tmdbMetadataRepository?.detailActivity ?: SyncActivity()
     val trends = SyncActivity()
 
+    internal fun swedishGuideChanged(enabled: Boolean) {
+        invalidateFavoriteTimeline(epgChanged = true)
+        fullEpgData.clear()
+        preparedEpgCategoryIds.clear()
+        loadedFullEpgIds.clear()
+        if (enabled) viewModelScope.launch {
+            if (!_repository.prepareSwedishGuide() && sessionManager.isCurrent() &&
+                sessionManager.getUseExternalSwedishEpg() && !ProviderTraffic.playing()) {
+                showStatusMessage("Svensk EPG är inte tillgänglig just nu")
+            }
+        }
+    }
+
     fun refreshEpgOnly() {
         if (isUpdatingBackground) return
         if (requiresSyncSelection) { openSyncSelection(); return }

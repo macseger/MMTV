@@ -1,5 +1,7 @@
 package com.example.mmtv.ui.components
 
+import androidx.compose.material.icons.filled.Tv
+
 import androidx.compose.foundation.BorderStroke
 import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
@@ -622,6 +624,8 @@ private fun QuickGuide(
 
 @Composable
 fun QuickInfoOverlay(
+    pictureFocus: FocusRequester,
+    onPicture: (() -> Unit)?,
     media: MediaSource,
     viewModel: MediaViewModel,
     categories: List<GroupedMedia>,
@@ -832,14 +836,14 @@ fun QuickInfoOverlay(
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
             val elementSpacing = 8.dp
             val actionButtonCount =
-                2 + (if (showSubtitles) 1 else 0) + (if (showAudioTracks) 1 else 0)
+                2 + (if (onPicture != null) 1 else 0) + (if (showSubtitles) 1 else 0) + (if (showAudioTracks) 1 else 0)
             val controlsWidth = 132.dp * actionButtonCount.toFloat()
             val interControlSpacing = elementSpacing * (actionButtonCount - 1).toFloat()
             val widthAfterControls = maxWidth - controlsWidth - interControlSpacing
             val visibleHistoryCardCount =
                 (widthAfterControls / (112.dp + elementSpacing)).toInt().coerceAtLeast(1)
             val historyCardWidth =
-                widthAfterControls / visibleHistoryCardCount.toFloat() - elementSpacing
+                (widthAfterControls / visibleHistoryCardCount.toFloat() - elementSpacing).let { if (onPicture != null) it.coerceAtLeast(112.dp) else it }
 
             LazyRow(
                 modifier = Modifier
@@ -897,17 +901,31 @@ fun QuickInfoOverlay(
                             KeyEvent.KEYCODE_DPAD_RIGHT -> {
                                 if (it.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) {
                                     when {
+                                        onPicture != null -> runCatching { pictureFocus.requestFocus() }
                                         showSubtitles -> runCatching { subtitleFocusRequester.requestFocus() }
                                         showAudioTracks -> runCatching { audioFocusRequester.requestFocus() }
                                     }
                                 }
-                                showSubtitles || showAudioTracks
+                                onPicture != null || showSubtitles || showAudioTracks
                             }
                             else -> false
                         }
                     },
                     onClick = { viewModel.toggleFavorite(media) }
                 )
+            }
+
+            if (onPicture != null) {
+                item(contentType = "action") {
+                    ActionButton(
+                        icon = androidx.compose.material.icons.Icons.Default.Tv,
+                        label = "Bildinfo",
+                        focusRequester = pictureFocus,
+                        onFocus = onFocusAction,
+                        onBlur = onBlurAction,
+                        onClick = onPicture
+                    )
+                }
             }
 
             if (showSubtitles) {
@@ -922,7 +940,7 @@ fun QuickInfoOverlay(
                             when (it.nativeKeyEvent.keyCode) {
                                 KeyEvent.KEYCODE_DPAD_LEFT -> {
                                     if (it.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) {
-                                        runCatching { favoriteButtonFocusRequester.requestFocus() }
+                                        runCatching { (if (onPicture != null) pictureFocus else favoriteButtonFocusRequester).requestFocus() }
                                     }
                                     true
                                 }
@@ -954,7 +972,7 @@ fun QuickInfoOverlay(
                                     if (it.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) {
                                         runCatching {
                                             if (showSubtitles) subtitleFocusRequester.requestFocus()
-                                            else favoriteButtonFocusRequester.requestFocus()
+                                            else (if (onPicture != null) pictureFocus else favoriteButtonFocusRequester).requestFocus()
                                         }
                                     }
                                     true
@@ -986,7 +1004,7 @@ fun QuickInfoOverlay(
                                     when {
                                         showAudioTracks -> audioFocusRequester.requestFocus()
                                         showSubtitles -> subtitleFocusRequester.requestFocus()
-                                        else -> favoriteButtonFocusRequester.requestFocus()
+                                        else -> (if (onPicture != null) pictureFocus else favoriteButtonFocusRequester).requestFocus()
                                     }
                                 }
                             }

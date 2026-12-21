@@ -450,6 +450,10 @@ class SessionManager private constructor(context: Context, private val stage: St
 
     fun getShowPlaybackDetails(): Boolean = prefs.getBoolean("show_playback_details", false)
 
+    var pauseForControls: Boolean
+        get() = prefs.getBoolean("pause_for_controls", false)
+        set(value) { prefs.edit { putBoolean("pause_for_controls", value) } }
+
     fun setUseTunneling(enabled: Boolean) {
         prefs.edit { putBoolean("use_tunneling", enabled) }
     }

@@ -123,6 +123,13 @@ class MediaRepository(
 
     private val gson = Gson()
     private val cacheDir = context.cacheDir
+    private val swedishGuide by lazy { SwedishGuide(session, cacheDir) }
+
+    internal suspend fun prepareSwedishGuide(): Boolean = withContext(Dispatchers.IO) {
+        if (!session.isCurrent() || !session.getUseExternalSwedishEpg()) return@withContext false
+        swedishGuide.prepare()
+    }
+
     private val epgParser = EpgParser()
     private var piconFileMap: Map<String, String>? = null
     private val piconMapLock = Any()
@@ -720,30 +727,8 @@ class MediaRepository(
                 val externalEnabled = session.getUseExternalSwedishEpg()
                 var externalSucceeded = !externalEnabled
                 if (externalEnabled) {
-                    try {
-                        val xmlFile = File(cacheDir, "swedish_epg.xml")
-                        val stale = !xmlFile.exists() || System.currentTimeMillis() - xmlFile.lastModified() > 24 * 60 * 60 * 1000L
-                        if (forceRefresh || stale) downloadEpgFile(xmlFile) {
-                            api.getExternalEpg("https://iptv-epg.org/files/epg-se.xml")
-                        }
-
-                        val now = System.currentTimeMillis() / 1000
-                        val existingEpgIds = mediaDao.getEpgIdsWithListings(now).toSet()
-                        val channelsNeedingEpg = selectedLive.filter { channel ->
-                            val epgId = channel.epgId?.takeIf(String::isNotBlank) ?: "stream:${channel.id}"
-                            epgId !in existingEpgIds
-                        }
-
-                        externalSucceeded = if (channelsNeedingEpg.isEmpty()) {
-                            true
-                        } else {
-                            parseAndStoreExternalEpg(xmlFile, channelsNeedingEpg) > 0
-                        }
-                    } catch (e: kotlinx.coroutines.CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        android.util.Log.e("MediaRepository", "Kunde inte ladda extern SE EPG: ${e.javaClass.simpleName}")
-                    }
+                    // A forced provider refresh never bypasses the independent 24-hour XMLTV cache.
+                    externalSucceeded = prepareSwedishGuide()
                 }
                 StartupDiagnostics.timed("delete_old_epg", "trigger=epg_refresh") {
                     mediaDao.deleteOldEpg(System.currentTimeMillis() / 1000)
@@ -832,7 +817,12 @@ class MediaRepository(
                     }
                 }
             }
-            key to read().ifEmpty { cached }
+            val primary = read().ifEmpty { cached }
+            val listings = if (session.isCurrent() && session.getUseExternalSwedishEpg()) {
+                // Outside the provider lock: a slow XMLTV host must not hold up the player.
+                swedishGuide.fill(key, channel.title, primary)
+            } else primary
+            key to listings
         }
 
     private data class ChannelEpgResult(

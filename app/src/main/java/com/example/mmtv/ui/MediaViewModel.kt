@@ -122,6 +122,7 @@ class MediaViewModel(
 
     }
 
+    internal val videoDiagnostics = VideoDiagnostics()
     private val playerFactory = MmtvPlayer(context)
     var exoPlayer: ExoPlayer? = null
         private set
@@ -1181,11 +1182,6 @@ class MediaViewModel(
                 // Explicit refresh bypasses cache. Saving a selection reuses the picker response.
 
                 val manual = forceRefresh && !resuming && !sessionManager.isSyncSelectionPending()
-                if (diagnosticTrigger == "process_startup" && !resuming &&
-                    !sessionManager.isSyncSelectionPending() && sessionManager.getSyncCategories(MediaType.LIVE).isNotEmpty() &&
-                    !_repository.needsSync(MediaType.LIVE)) {
-                    sessionManager.requestRefresh(listOf(MediaType.LIVE))
-                }
                 val needsLibrarySync = manual || _repository.needsLibrarySync()
                 StartupDiagnostics.event("library_decision", "sync=$needsLibrarySync force=$forceRefresh pending=${sessionManager.isSyncSelectionPending()}")
                 if (needsLibrarySync) {
@@ -1754,6 +1750,19 @@ class MediaViewModel(
     val manualGuide = SyncActivity()
     val detailActivity = tmdbMetadataRepository?.detailActivity ?: SyncActivity()
     val trends = SyncActivity()
+
+    internal fun swedishGuideChanged(enabled: Boolean) {
+        invalidateFavoriteTimeline(epgChanged = true)
+        fullEpgData.clear()
+        preparedEpgCategoryIds.clear()
+        loadedFullEpgIds.clear()
+        if (enabled) viewModelScope.launch {
+            if (!_repository.prepareSwedishGuide() && sessionManager.isCurrent() &&
+                sessionManager.getUseExternalSwedishEpg() && !ProviderTraffic.playing()) {
+                showStatusMessage("Svensk EPG är inte tillgänglig just nu")
+            }
+        }
+    }
 
     fun refreshEpgOnly() {
         if (isUpdatingBackground) return

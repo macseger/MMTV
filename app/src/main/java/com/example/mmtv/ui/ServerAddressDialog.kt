@@ -78,6 +78,7 @@ internal fun ServerAddressDialog(
     }
 
     AlertDialog(
+        modifier = Modifier.settingsDialogFrame(),
         onDismissRequest = { close() },
         title = { Text("Byt serveradress") },
         text = {
@@ -114,7 +115,7 @@ internal fun ServerAddressDialog(
             }
         },
         confirmButton = {
-            if (!busy) Button(modifier = Modifier.focusRequester(action).focusProperties {
+            if (!busy) Button(modifier = Modifier.settingsFocusRing().focusRequester(action).focusProperties {
                 left = cancel
                 if (target == null) up = input
             }, onClick = {
@@ -145,7 +146,7 @@ internal fun ServerAddressDialog(
             }) { Text(if (target == null) "Granska" else "Verifiera och byt") }
         },
         dismissButton = {
-            TextButton(onClick = { close() }, modifier = Modifier.focusRequester(cancel).focusProperties {
+            TextButton(onClick = { close() }, modifier = Modifier.settingsFocusRing().focusRequester(cancel).focusProperties {
                 if (!busy) right = action
                 if (target == null) up = input
             }) { Text("Avbryt") }

@@ -2,9 +2,9 @@ package com.example.mmtv.ui
 
 internal fun videoQualityLabel(width: Int, height: Int): String = when {
     width <= 0 || height <= 0 -> "—"
-    height > 1080 -> "4K"
-    height == 1080 -> "Full HD"
-    height >= 720 -> "HD"
+    width >= 3840 || height > 1080 -> "4K"
+    width >= 1920 || height == 1080 -> "Full HD"
+    width >= 1280 || height >= 720 -> "HD"
     else -> "SD"
 }
 

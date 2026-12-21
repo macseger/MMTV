@@ -233,10 +233,7 @@ class MainActivity : AppCompatActivity() {
                         val sections by sharedViewModel.catalogStatus.collectAsState()
                         val guide = sharedViewModel.manualGuide.recent()
                         val demand = sharedViewModel.repository.guideActivity.recent()
-                        val trends = sharedViewModel.trends.recent()
-                        val details = sharedViewModel.detailActivity.recent()
                         val epg = if (demand == Status.ACTIVE) demand else guide ?: demand
-                        val tmdb = if (details == Status.ACTIVE) details else trends ?: details
                         var waitSeconds by remember { mutableLongStateOf(0L) }
                         LaunchedEffect(sections, epg, sharedViewModel.startupError, sharedViewModel.updateStatus, currentRoute) {
                             val host = loginInfo?.first ?: return@LaunchedEffect
@@ -452,6 +449,9 @@ class MainActivity : AppCompatActivity() {
                             topBar = {
                                 if (showTopBar) {
                                     TopBar(
+                                        onRefreshTv = if (currentRoute == "home") {
+                                            sharedViewModel::refreshTvChannels
+                                        } else null,
                                         onNavigate = { dest -> 
                                             if (dest == "home" || dest == "live" || dest == "movies" || dest == "series") {
                                                 explicitSectionRoute = dest
@@ -837,6 +837,7 @@ class MainActivity : AppCompatActivity() {
                                         var useTunneling by remember { mutableStateOf(sessionManager.getUseTunneling()) }
                                         
                                         SettingsScreen(
+                                            videoDiagnostics = sharedViewModel.videoDiagnostics,
                                             syncText = syncText,
                                             onRetry = if (incomplete && canRetry) sharedViewModel::refreshDataManually else null,
                                             username = loginInfo?.second ?: "Okänd",
@@ -899,8 +900,7 @@ class MainActivity : AppCompatActivity() {
                                             onToggleExternalEpg = { enabled ->
                                                 useExternalEpg = enabled
                                                 sessionManager.setUseExternalSwedishEpg(enabled)
-                                                // Uppdatera tablåerna direkt för att reflektera ändringen (lägg till eller ta bort extern EPG)
-                                                sharedViewModel.refreshEpgOnly()
+                                                sharedViewModel.swedishGuideChanged(enabled)
                                             },
                                             onToggleTunneling = { enabled ->
                                                 useTunneling = enabled
@@ -1106,10 +1106,14 @@ class MainActivity : AppCompatActivity() {
                                     }
                                 }
                                 val player = currentRoute == "player/{url}"
+                                TmdbNotice(
+                                    activity = sharedViewModel.trends,
+                                    hidden = player || sharedViewModel.isInPipMode || currentRoute == "login",
+                                    modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp)
+                                )
                                 val showPanel = if (player) pauseNotice else
                                     syncing || recentCatalog || guide != null || showDemand ||
-                                        demand == Status.LIMITED || demand == Status.ERROR ||
-                                        trends != null
+                                        demand == Status.LIMITED || demand == Status.ERROR
                                 val banner = sharedViewModel.updateStatus
                                 AnimatedVisibility(
                                     visible = (showPanel || banner != null) && !sharedViewModel.isInPipMode &&
@@ -1123,7 +1127,7 @@ class MainActivity : AppCompatActivity() {
                                     var lastPanel by remember { mutableStateOf(showPanel) }
                                     if (showPanel || banner != null) SideEffect { lastPanel = showPanel }
                                     if (showPanel || (banner == null && lastPanel)) {
-                                        SyncPanel(sections, waitSeconds, epg, tmdb)
+                                        SyncPanel(sections, waitSeconds, epg)
                                         return@AnimatedVisibility
                                     }
                                     val statusText = banner.orEmpty()

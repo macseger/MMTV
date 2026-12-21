@@ -32,6 +32,7 @@ internal fun CategoryReplacementDialog(
     val first = remember { FocusRequester() }
     val approve = remember { FocusRequester() }
     AlertDialog(
+        modifier = Modifier.settingsDialogFrame(),
         onDismissRequest = cancel,
         title = { Text(if (review) "Granska ersättningar" else "Ersätt kategori · ${index + 1} av ${steps.size}") },
         text = {
@@ -42,7 +43,7 @@ internal fun CategoryReplacementDialog(
                         LazyColumn(Modifier.heightIn(max = 280.dp)) {
                             itemsIndexed(steps) { row, (plan, id) ->
                                 val selected = choices.getValue(plan.type to id)
-                                TextButton(onClick = { index = row }, modifier = Modifier.fillMaxWidth()) {
+                                TextButton(onClick = { index = row }, modifier = Modifier.fillMaxWidth().settingsFocusRing()) {
                                     Text("${plan.type.section} · ${plan.missing[id]} → ${plan.unused[selected]} ($selected)")
                                 }
                             }
@@ -63,7 +64,7 @@ internal fun CategoryReplacementDialog(
                                         choices[key] = option.key
                                         index = if (choices.size == steps.size) steps.size else index + 1
                                     },
-                                    modifier = Modifier.fillMaxWidth().then(
+                                    modifier = Modifier.fillMaxWidth().settingsFocusRing().then(
                                         if (row == 0) Modifier.focusRequester(first) else Modifier
                                     )
                                 ) {
@@ -77,19 +78,19 @@ internal fun CategoryReplacementDialog(
         },
         confirmButton = {
             if (review) {
-                Button(modifier = Modifier.focusRequester(approve), onClick = {
+                Button(modifier = Modifier.settingsFocusRing().focusRequester(approve), onClick = {
                     confirm(plans.associate { plan ->
                         plan.type to plan.missing.keys.associateWith { choices.getValue(plan.type to it) }
                     })
                 }) { Text("Bekräfta och fortsätt") }
             } else if (index > 0) {
-                TextButton(onClick = { index-- }) { Text("Föregående") }
+                TextButton(modifier = Modifier.settingsFocusRing(), onClick = { index-- }) { Text("Föregående") }
             }
             LaunchedEffect(index) {
                 withFrameNanos { }
                 if (review) approve.requestFocus() else first.requestFocus()
             }
         },
-        dismissButton = { TextButton(onClick = cancel) { Text("Avbryt") } }
+        dismissButton = { TextButton(modifier = Modifier.settingsFocusRing(), onClick = cancel) { Text("Avbryt") } }
     )
 }

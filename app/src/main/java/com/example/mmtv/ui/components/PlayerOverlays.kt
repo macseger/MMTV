@@ -1,6 +1,8 @@
 package com.example.mmtv.ui.components
 
 import androidx.compose.material.icons.filled.Tv
+import com.example.mmtv.ui.broadcastKey
+import com.example.mmtv.ui.mobileListings
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
@@ -579,6 +581,7 @@ private fun QuickGuide(
     formatter: DateTimeFormatter,
     modifier: Modifier
 ) {
+    val compact = com.example.mmtv.BuildConfig.IS_DEV
     val ordered = remember(listings) {
         listings.filter { (it.stopTimestamp ?: 0L) > (it.startTimestamp ?: 0L) }
             .sortedBy { it.startTimestamp }
@@ -591,7 +594,7 @@ private fun QuickGuide(
     BoxWithConstraints(modifier.fillMaxWidth()) {
         // Lämna alltid plats för kanalinfo och kontroller på låga skärmar.
         if (maxHeight >= 52.dp) {
-            val count = if (maxWidth >= 720.dp) 4 else 3
+            val count = if (compact || maxWidth >= 720.dp) 4 else 3
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 programs.take(count).forEach { program ->
                     val live = program === current
@@ -601,19 +604,19 @@ private fun QuickGuide(
                         shape = RoundedCornerShape(10.dp),
                         border = if (live) BorderStroke(1.dp, Mint.copy(alpha = 0.65f)) else Hairline
                     ) {
-                        Column(Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+                        Column(Modifier.padding(horizontal = if (compact) 6.dp else 10.dp, vertical = if (compact) 3.dp else 6.dp)) {
                             val start = formatter.format(Instant.ofEpochSecond(program.startTimestamp ?: 0L))
                             val stop = formatter.format(Instant.ofEpochSecond(program.stopTimestamp ?: 0L))
                             Text(
                                 if (live) "NU  $start–$stop" else "$start–$stop",
-                                style = MaterialTheme.typography.labelMedium,
+                                style = if (compact) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.Bold,
                                 color = if (live) Mint else Secondary,
                                 maxLines = 1
                             )
                             Text(
                                 program.title.orEmpty(), color = Color.White,
-                                style = MaterialTheme.typography.bodyMedium,
+                                style = if (compact) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis
                             )
                         }
@@ -690,7 +693,7 @@ fun QuickInfoOverlay(
             onTvGuideClick, onCategoryRequest, onPicture, onSubtitlesClick.takeIf { showSubtitles },
             onAudioTracksClick.takeIf { showAudioTracks }, onRecentChannelClick, onCloseRequest) {
             QuickGuide(viewModel.getCachedFullEpgForId(media.id), epg, now, timeFormatter,
-                Modifier.horizontalScroll(rememberScrollState()).width(650.dp))
+                Modifier.horizontalScroll(rememberScrollState()).width(570.dp))
         }
         return
     }
@@ -1478,8 +1481,13 @@ fun EpgModal(
     BackHandler { onClose() }
     
     LaunchedEffect(media.id, media.tvArchive) { viewModel.loadArchiveEpg(media) }
-    val fullEpg = (viewModel.getCachedFullEpgForId(media.id) + viewModel.getCachedArchiveEpgForId(media.id))
-        .distinctBy { "${it.id}_${it.startTimestamp}" }
+    val mobile = com.example.mmtv.BuildConfig.IS_DEV
+    val guide = viewModel.getCachedFullEpgForId(media.id)
+    val archive = viewModel.getCachedArchiveEpgForId(media.id)
+    val fullEpg = remember(guide, archive) {
+        if (mobile) mobileListings(guide, archive)
+        else (guide + archive).distinctBy { "${it.id}_${it.startTimestamp}" }
+    }
     val archiveEpgLoading = viewModel.isArchiveEpgLoading(media.id)
     val timeFormatter = remember { DateTimeFormatter.ofPattern("HH:mm").withZone(ZoneId.systemDefault()) }
     val piconUrl = media.icon
@@ -1501,7 +1509,7 @@ fun EpgModal(
             val startTs = epg.startTimestamp ?: 0L
             val stopTs = epg.stopTimestamp ?: 0L
             EpgUiItem(
-                id = "${epg.id ?: ""}_$startTs",
+                id = if (mobile) broadcastKey(epg) else "${epg.id ?: ""}_$startTs",
                 title = epg.title ?: "",
                 description = epg.description ?: "",
                 startText = timeFormatter.format(Instant.ofEpochSecond(startTs)),
@@ -1535,17 +1543,17 @@ fun EpgModal(
     ) {
         Card(
             modifier = Modifier
-                .fillMaxWidth(0.85f)
-                .fillMaxHeight(0.85f)
+                .fillMaxWidth(if (mobile) 0.96f else 0.85f)
+                .fillMaxHeight(if (mobile) 0.96f else 0.85f)
                 .clickable(enabled = false) {},
             colors = CardDefaults.cardColors(containerColor = Panel),
             shape = MaterialTheme.shapes.large,
             border = Hairline
         ) {
-            Column(modifier = Modifier.padding(24.dp)) {
+            Column(modifier = Modifier.padding(if (mobile) 9.dp else 24.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(
-                        modifier = Modifier.size(50.dp).graphicsLayer { clip = true; shape = RoundedCornerShape(8.dp) },
+                        modifier = Modifier.size(if (mobile) 30.dp else 50.dp).graphicsLayer { clip = true; shape = RoundedCornerShape(8.dp) },
                         contentAlignment = Alignment.Center
                     ) {
                         AsyncImage(
@@ -1561,18 +1569,18 @@ fun EpgModal(
                             Icon(Icons.Default.Tv, null, tint = Color.Gray)
                         }
                     }
-                    Spacer(modifier = Modifier.width(16.dp))
-                    Column {
-                        Text(text = media.title ?: "Programguide", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.ExtraBold, color = Color.White)
-                        Text(text = "Programtablå", style = MaterialTheme.typography.bodyMedium, color = Cyan)
+                    Spacer(modifier = Modifier.width(if (mobile) 8.dp else 16.dp))
+                    Column(if (mobile) Modifier.weight(1f) else Modifier) {
+                        Text(text = media.title ?: "Programguide", style = if (mobile) MaterialTheme.typography.titleSmall else MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.ExtraBold, color = Color.White)
+                        Text(text = "Programtablå", style = if (mobile) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium, color = Cyan)
                     }
-                    Spacer(modifier = Modifier.weight(1f))
+                    if (!mobile) Spacer(modifier = Modifier.weight(1f))
                     IconButton(onClick = onClose) { 
                         Icon(Icons.Default.Close, null, tint = Color.White) 
                     }
                 }
                 
-                Spacer(modifier = Modifier.height(24.dp))
+                Spacer(modifier = Modifier.height(if (mobile) 4.dp else 24.dp))
 
                 if (archiveEpgLoading) {
                     Row(
@@ -1601,6 +1609,7 @@ fun EpgModal(
                             contentType = { _, _ -> "epg_item" }
                         ) { index, epg ->
                             var isItemFocused by remember { mutableStateOf(false) }
+                            var expanded by remember(epg.id) { mutableStateOf(false) }
                             val canPlayArchive = media.tvArchive == true && epg.stopTimestamp <= nowTs
 
                             Surface(
@@ -1610,26 +1619,27 @@ fun EpgModal(
                                     .onFocusChanged { isItemFocused = it.isFocused }
                                     .clickable {
                                         if (canPlayArchive) onPlayArchive(epg.source)
+                                        else if (mobile) expanded = !expanded
                                     }
-                                    .padding(vertical = 4.dp),
+                                    .padding(vertical = if (mobile) 2.dp else 4.dp),
                                 color = if (epg.isCurrent) Mint.copy(alpha = 0.10f) else Tile,
                                 border = if (isItemFocused) FocusRing else Hairline,
                                 shape = RoundedCornerShape(12.dp)
                             ) {
-                                Row(modifier = Modifier.padding(16.dp)) {
-                                    Column(modifier = Modifier.width(96.dp)) {
+                                Row(modifier = Modifier.padding(if (mobile) 7.dp else 16.dp)) {
+                                    Column(modifier = Modifier.width(if (mobile) 55.dp else 96.dp)) {
                                         if (epg.isCurrent) {
                                             Text("NU", color = Mint, fontWeight = FontWeight.Bold,
                                                 style = MaterialTheme.typography.labelMedium)
                                         }
-                                        Text(text = epg.startText, style = MaterialTheme.typography.titleMedium, color = Color.White, fontWeight = FontWeight.Bold)
+                                        Text(text = epg.startText, style = if (mobile) MaterialTheme.typography.labelMedium else MaterialTheme.typography.titleMedium, color = Color.White, fontWeight = FontWeight.Bold)
                                         Text(text = epg.stopText, style = MaterialTheme.typography.bodySmall, color = Secondary)
                                         if (epg.isCurrent) {
                                             val progress = (nowTs - epg.startTimestamp).toFloat() /
                                                 (epg.stopTimestamp - epg.startTimestamp)
                                             LinearProgressIndicator(
                                                 progress = { progress },
-                                                modifier = Modifier.padding(top = 6.dp).width(68.dp)
+                                                modifier = Modifier.padding(top = 6.dp).width(if (mobile) 42.dp else 68.dp)
                                                     .height(3.dp).clip(CircleShape),
                                                 color = Cyan,
                                                 trackColor = Color.White.copy(alpha = 0.12f)
@@ -1640,16 +1650,16 @@ fun EpgModal(
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
                                             text = epg.title, 
-                                            style = MaterialTheme.typography.titleLarge, 
+                                            style = if (mobile) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleLarge,
                                             fontWeight = if (epg.isCurrent) FontWeight.ExtraBold else FontWeight.Bold,
                                             color = Color.White
                                         )
                                         if (epg.description.isNotBlank()) {
                                             Text(
                                                 text = epg.description, 
-                                                style = MaterialTheme.typography.bodyMedium, 
+                                                style = if (mobile) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
                                                 color = Secondary,
-                                                maxLines = if (isItemFocused) 10 else 2,
+                                                maxLines = if (expanded) Int.MAX_VALUE else if (isItemFocused) 10 else if (mobile) 1 else 2,
                                                 overflow = TextOverflow.Ellipsis
                                             )
                                         }
@@ -1660,7 +1670,8 @@ fun EpgModal(
                                             ) {
                                                 Text(
                                                     text = "SPELA FRÅN BÖRJAN",
-                                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                                    modifier = if (mobile) Modifier.padding(horizontal = 6.dp, vertical = 2.dp) else Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                                    style = if (mobile) MaterialTheme.typography.labelSmall else LocalTextStyle.current,
                                                     color = Color.White,
                                                     fontWeight = FontWeight.Bold
                                                 )

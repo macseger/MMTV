@@ -249,6 +249,7 @@ fun PlayerScreen(
     var pausedByControls by remember(owner) { mutableStateOf(false) }
     var playRequested by remember(owner) { mutableStateOf(exoPlayer.playWhenReady) }
     var controlsOpen by remember(owner) { mutableStateOf(false) }
+    var scrubbing by remember(owner) { mutableStateOf(false) }
     var interaction by remember(owner) { mutableIntStateOf(0) }
     var vodControlsDismissed by remember(url) { mutableStateOf(false) }
     var isCurrentMediaSeekable by remember(url) { mutableStateOf(false) }
@@ -256,8 +257,11 @@ fun PlayerScreen(
         isTimelinePlayback &&
         !isActualLiveRoute &&
         (!isCatchupPlayback || isCurrentMediaSeekable) &&
-        (controlsOpen || showSeekFeedback || !isPlaying || pictureOpen || returningToPicture) &&
+        (controlsOpen || scrubbing || showSeekFeedback || !isPlaying || pictureOpen || returningToPicture) &&
         !vodControlsDismissed
+
+    val mobileCinema = com.example.mmtv.BuildConfig.IS_DEV && useVodControls
+    val cinemaPanel = mobileCinema && (showVodControls || overlayState != OverlayState.NONE)
 
     var seekMessage by remember { mutableStateOf("") }
     
@@ -507,6 +511,14 @@ fun PlayerScreen(
         dismissControls()
     }
 
+    fun seekOnTimeline(position: Long) {
+        if (duration > 0 && duration != C.TIME_UNSET) {
+            val target = position.coerceIn(0L, duration)
+            exoPlayer.seekTo(target)
+            currentPosition = target
+        }
+    }
+
     fun performSeek(offsetMs: Long, isLongPress: Boolean = false) {
         seekJob?.cancel()
         accumulatedSeekMs += offsetMs
@@ -569,8 +581,8 @@ fun PlayerScreen(
         }
     }
 
-    LaunchedEffect(controlsOpen, interaction, playRequested, pictureOpen, overlayState) {
-        if (controlsOpen && playRequested && !pictureOpen && overlayState == OverlayState.NONE) {
+    LaunchedEffect(controlsOpen, interaction, playRequested, pictureOpen, overlayState, scrubbing) {
+        if (controlsOpen && !scrubbing && playRequested && !pictureOpen && overlayState == OverlayState.NONE) {
             delay(5000)
             dismissControls(resume = false)
         }
@@ -942,8 +954,8 @@ fun PlayerScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black)
-                .pointerInput(owner, viewModel.isTvMode, mobileLive) {
-                    if (!viewModel.isTvMode && !mobileLive) {
+                .pointerInput(owner, viewModel.isTvMode, mobileLive, cinemaPanel) {
+                    if (!viewModel.isTvMode && !mobileLive && !cinemaPanel) {
                         detectTapGestures(
                             onTap = {
                                 if (overlayState != OverlayState.NONE) {
@@ -969,8 +981,8 @@ fun PlayerScreen(
                         )
                     }
                 }
-                .pointerInput(mobileLive) {
-                    if (!viewModel.isTvMode && !mobileLive) {
+                .pointerInput(mobileLive, cinemaPanel) {
+                    if (!viewModel.isTvMode && !mobileLive && !cinemaPanel) {
                         detectVerticalDragGestures(
                             onDragEnd = {
                                 if (media?.type == MediaType.LIVE && playlist.isNotEmpty()) {
@@ -992,8 +1004,8 @@ fun PlayerScreen(
                         )
                     }
                 }
-                .pointerInput(mobileLive) {
-                    if (!viewModel.isTvMode && !mobileLive) {
+                .pointerInput(mobileLive, cinemaPanel) {
+                    if (!viewModel.isTvMode && !mobileLive && !cinemaPanel) {
                         detectHorizontalDragGestures(
                             onDragEnd = {
                                 if (media?.type != MediaType.LIVE) {
@@ -1388,7 +1400,7 @@ fun PlayerScreen(
             )
         }
 
-        if (detailsVisible && (!mobileLive || overlayState == OverlayState.NONE)) {
+        if (detailsVisible && !cinemaPanel && (!mobileLive || overlayState == OverlayState.NONE)) {
             val format = detailVideoFormat
             val resolution = if (format != null && format.width > 0 && format.height > 0) {
                 "${videoQualityLabel(format.width, format.height)} · ${format.width}×${format.height}"
@@ -1440,7 +1452,7 @@ fun PlayerScreen(
         }
 
         // --- PHONE MODE CAST BUTTON ---
-        if (!viewModel.isTvMode) {
+        if (!viewModel.isTvMode && !cinemaPanel) {
             Box(modifier = Modifier.fillMaxSize().padding(32.dp)) {
                 CastButton(modifier = Modifier.size(40.dp).align(Alignment.TopEnd))
             }
@@ -1454,6 +1466,11 @@ fun PlayerScreen(
             modifier = Modifier.fillMaxSize()
         ) {
             VodControlOverlay(
+                onMobileDismiss = { dismissControls() },
+                onScrubbing = { dragging ->
+                    scrubbing = dragging
+                    interaction++
+                },
                 pictureFocus = pictureFocus,
                 onPicture = if (useVodControls) openPicture else null,
                 title = presentationTitle,
@@ -1480,13 +1497,8 @@ fun PlayerScreen(
                 } else null,
                 onReturnToLive = if (isCatchupPlayback) onReturnToLive else null,
                 onCycleVideoResizeMode = { videoResizeMode = videoResizeMode.next() },
-                onSeekBy = { offsetMs ->
-                    if (duration > 0 && duration != C.TIME_UNSET) {
-                        val target = (currentPosition + offsetMs).coerceIn(0L, duration)
-                        exoPlayer.seekTo(target)
-                        currentPosition = target
-                    }
-                },
+                onSeekBy = { offsetMs -> seekOnTimeline(currentPosition + offsetMs) },
+                onMobileSeek = ::seekOnTimeline,
                 onContinueWatching = {
                     if (useVodControls && exoPlayer.playWhenReady) setPlayback(false)
                     else dismissControls(resume = true)
@@ -1725,7 +1737,7 @@ fun PlayerScreen(
             )
         }
 
-        if (mobileLive && (isSubtitlesVisible || overlayState == OverlayState.AUDIO_TRACKS)) {
+        if ((mobileLive || mobileCinema) && (isSubtitlesVisible || overlayState == OverlayState.AUDIO_TRACKS)) {
             BackHandler { closeTrackModal() }
         }
 
@@ -1844,6 +1856,9 @@ fun PlayerScreen(
 
 @Composable
 fun VodControlOverlay(
+    onMobileDismiss: () -> Unit,
+    onMobileSeek: (Long) -> Unit,
+    onScrubbing: (Boolean) -> Unit,
     pictureFocus: FocusRequester,
     onPicture: (() -> Unit)?,
     title: String?,
@@ -1876,6 +1891,22 @@ fun VodControlOverlay(
     val resizeModeFocusRequester = remember { FocusRequester() }
     val nextControlFocusRequester = remember { FocusRequester() }
     val returnToLiveFocusRequester = remember { FocusRequester() }
+    if (com.example.mmtv.BuildConfig.IS_DEV && onPicture != null) {
+        MobileCinema(title, poster, currentEpisodeLabel, rating, metadata, description,
+            currentPosition, duration, seekMessage.takeIf { accumulatedSeekMs != 0L }, videoResizeModeLabel,
+            timelineFocusRequester, onMobileSeek, onScrubbing, onMobileDismiss) {
+            val focus: (FocusRequester, Boolean) -> Unit = { _, _ -> }
+            VodIcon(focus, if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                if (isPlaying) "Pausa" else "Spela", continueWatchingFocusRequester, onContinueWatching)
+            VodIcon(focus, Icons.Default.Subtitles, "Undertexter", subtitleIconFocusRequester, onToggleSubtitles)
+            VodIcon(focus, Icons.AutoMirrored.Filled.VolumeUp, "Ljudspråk", audioIconFocusRequester, onToggleAudioTracks)
+            VodIcon(focus, Icons.Default.AspectRatio, "Bildformat · $videoResizeModeLabel",
+                resizeModeFocusRequester, onCycleVideoResizeMode)
+            VodIcon(focus, Icons.Default.Tv, "Bildinfo", pictureFocus, onPicture)
+            if (onPlayNext != null) VodIcon(focus, Icons.Default.SkipNext, "Nästa avsnitt", nextControlFocusRequester, onPlayNext)
+        }
+        return
+    }
     val controlTextStyle = MaterialTheme.typography.labelLarge.copy(
         fontWeight = FontWeight.ExtraBold,
         fontSize = 13.sp,
@@ -2440,7 +2471,7 @@ private fun RowScope.VodIcon(
     Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
         Surface(
             onClick = action,
-            modifier = Modifier.widthIn(max = 56.dp).fillMaxWidth().aspectRatio(1f).focusRequester(focus)
+            modifier = Modifier.widthIn(max = if (com.example.mmtv.BuildConfig.IS_DEV) 48.dp else 56.dp).fillMaxWidth().aspectRatio(1f).focusRequester(focus)
                 .onFocusChanged {
                     focused = it.isFocused
                     onIconFocus(focus, focused)

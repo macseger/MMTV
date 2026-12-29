@@ -240,7 +240,21 @@ fun DetailsScreen(
     // Keep the header visible when Play receives focus. The TV default moves
     // every focused item to 30% of the viewport, even when it is already visible.
     val detailsBringIntoViewSpec = remember { object : BringIntoViewSpec {} }
-    CompositionLocalProvider(LocalBringIntoViewSpec provides detailsBringIntoViewSpec) {
+    if (com.example.mmtv.BuildConfig.IS_DEV) {
+        MobileDetails(
+            media, currentMetadata, detailBackdropUrl, viewModel.isDetailsLoading,
+            if (isSeries) seriesInfo?.episodes.orEmpty() else emptyMap(),
+            seasonList.toMap(), continueData, lastWatchedEpId != null, sessionManager,
+            favorite = { onToggleFavorite(media) },
+            play = { episode ->
+                val position = media.playbackKey(episode)?.let(sessionManager::getPlaybackPosition) ?: 0L
+                if (position > 10_000) {
+                    showResumeDialog = ResumeData(if (episode == null) media else null, episode, position)
+                } else if (episode != null) onPlayEpisode(episode, false)
+                else if (!isSeries) onPlayMovie(media, false)
+            }
+        )
+    } else CompositionLocalProvider(LocalBringIntoViewSpec provides detailsBringIntoViewSpec) {
         Box(
             modifier = Modifier
                 .fillMaxSize()

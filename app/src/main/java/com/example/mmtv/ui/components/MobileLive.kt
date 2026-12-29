@@ -19,6 +19,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.graphics.vector.ImageVector
 import coil.compose.AsyncImage
 import com.example.mmtv.model.*
 import com.example.mmtv.ui.MediaViewModel
@@ -138,48 +140,69 @@ internal fun MobileQuickInfo(
     BackHandler(onBack = close)
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
         Box(Modifier.matchParentSize().clickable { close() })
-        Column(Modifier.fillMaxWidth().background(livePanel, RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
-            .verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 4.dp),
-            verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(category, Modifier.weight(1f), style = MaterialTheme.typography.labelMedium)
-                Text(clock, style = MaterialTheme.typography.labelMedium)
-                IconButton(close) { Icon(Icons.Default.Close, "Stäng") }
-            }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                AsyncImage(media.resolvedIcon ?: media.icon, null, Modifier.size(44.dp), contentScale = ContentScale.Fit)
+        Column(Modifier.fillMaxWidth().background(livePanel, RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp))
+            .verticalScroll(rememberScrollState()).padding(horizontal = 10.dp, vertical = 3.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                AsyncImage(media.resolvedIcon ?: media.icon, null, Modifier.size(32.dp), contentScale = ContentScale.Fit)
                 Column(Modifier.weight(1f)) {
-                    Text(media.title.orEmpty(), color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
-                    Text(program?.title ?: "Ingen information", style = MaterialTheme.typography.titleSmall)
-                    if (timing.isNotBlank()) Text(timing, style = MaterialTheme.typography.bodySmall)
-                    if (technical.isNotBlank()) Text(technical, style = MaterialTheme.typography.labelSmall, color = Color.LightGray)
+                    Text(listOf(category, media.title.orEmpty(), clock).filter { it.isNotBlank() }.joinToString(" · "),
+                        color = MaterialTheme.colorScheme.primary, fontSize = 11.sp, lineHeight = 14.sp)
+                    Text(program?.title ?: "Ingen information", fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp, lineHeight = 17.sp)
+                    Text(listOf(timing, technical).filter { it.isNotBlank() }.joinToString("  ·  "),
+                        color = Color.LightGray, fontSize = 10.sp, lineHeight = 13.sp)
                 }
+                IconButton(close) { Icon(Icons.Default.Close, "Stäng", Modifier.size(18.dp)) }
             }
             val start = program?.startTimestamp ?: 0L
             val stop = program?.stopTimestamp ?: 0L
             if (stop > start) LinearProgressIndicator(
                 progress = { ((System.currentTimeMillis() / 1000 - start).toFloat() / (stop - start)).coerceIn(0f, 1f) },
-                modifier = Modifier.fillMaxWidth())
-            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                OutlinedButton(guide) { Text("TV-tablå") }
-                OutlinedButton({ vm.toggleFavorite(media) }) {
-                    Icon(if (favorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder, null, Modifier.size(18.dp))
-                    Text(" Favorit")
-                }
-                OutlinedButton(channels) { Text("Kanaler") }
-                picture?.let { OutlinedButton(it) { Text("Bildinfo") } }
-                subtitles?.let { OutlinedButton(it) { Text("Undertexter") } }
-                audio?.let { OutlinedButton(it) { Text("Ljudspråk") } }
-            }
-            upcoming()
-            if (history.isNotEmpty()) LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                items(history) { channel ->
-                    TextButton({ play(channel) }) {
-                        AsyncImage(channel.icon, null, Modifier.size(30.dp), contentScale = ContentScale.Fit)
-                        Text(" " + channel.title.orEmpty())
+                modifier = Modifier.fillMaxWidth().height(3.dp))
+            val actions = listOfNotNull(
+                Triple("TV-tablå", Icons.Default.DateRange, guide),
+                Triple("Favorit", if (favorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                    { vm.toggleFavorite(media) }),
+                Triple("Kanaler", Icons.Default.LiveTv, channels),
+                picture?.let { Triple("Bildinfo", Icons.Default.Tv, it) },
+                subtitles?.let { Triple("Text", Icons.Default.Subtitles, it) },
+                audio?.let { Triple("Ljud", Icons.Default.Headphones, it) }
+            )
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val count = if (maxWidth < 54.dp * actions.size) 4 else actions.size
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    actions.chunked(count).forEach { group ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            group.forEach { (name, icon, action) ->
+                                LiveAction(name, icon, action)
+                            }
+                        }
                     }
                 }
             }
+            upcoming()
+            if (history.isNotEmpty()) LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                items(history) { channel ->
+                    Row(Modifier.clickable { play(channel) }.heightIn(min = 40.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        AsyncImage(channel.icon, null, Modifier.size(24.dp), contentScale = ContentScale.Fit)
+                        Text(" " + channel.title.orEmpty(), style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RowScope.LiveAction(name: String, icon: ImageVector, action: () -> Unit) {
+    Surface(onClick = action, modifier = Modifier.weight(1f), color = Color(0xFF202C37),
+        shape = RoundedCornerShape(10.dp)) {
+        Column(Modifier.heightIn(min = 48.dp), horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center) {
+            Icon(icon, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
+            Text(name, fontSize = 10.sp, lineHeight = 13.sp)
         }
     }
 }

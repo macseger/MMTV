@@ -269,7 +269,7 @@ fun MediaListScreen(
         }
     ) {
         // COLUMN 1: CATEGORIES (TiviMate Sidebar Style)
-        if (isLive) Box(
+        if (isLive && !com.example.mmtv.BuildConfig.IS_DEV) Box(
             modifier = Modifier
                 .fillMaxHeight()
                 .width(240.dp)
@@ -325,7 +325,27 @@ fun MediaListScreen(
         }
 
         // COLUMN 2 & 3: CONTENT
-        if (isLive) {
+        if (isLive && com.example.mmtv.BuildConfig.IS_DEV) {
+            Column(Modifier.fillMaxSize()) {
+                MobileCategories(displayGroupedList.size, selectedCategoryIndex, { index ->
+                    val group = displayGroupedList[index]
+                    categoryDisplayTitle(group.title, group.categoryId, true)
+                }) { selectedCategoryIndex = it }
+                LazyColumn(state = listState) {
+                    items(selectedCategory?.items.orEmpty(), key = { it.id }) { media ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TvChannelItem(media, viewModel, Modifier.weight(1f),
+                                onClick = { onMediaSelected(media) },
+                                onToggleFavorite = { mediaToShowMenu = media })
+                            IconButton({ mediaToShowMenu = media }) {
+                                Icon(if (media.isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                                    "Ändra favorit", tint = MaterialTheme.colorScheme.primary)
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (isLive) {
             // TIVIMATE 3-COLUMN STYLE: [Categories | Channels | EPG Details]
             Row(modifier = Modifier.fillMaxSize()) {
                 // Column 2: Channel List

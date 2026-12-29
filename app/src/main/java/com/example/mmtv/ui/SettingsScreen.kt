@@ -93,7 +93,7 @@ internal fun SettingsScreen(
             }
         }
         val configuration = LocalConfiguration.current
-        val isTelevisionDevice =
+        val isTelevisionDevice = !BuildConfig.IS_DEV &&
             (configuration.uiMode and Configuration.UI_MODE_TYPE_MASK) == Configuration.UI_MODE_TYPE_TELEVISION
         val categoryFocusRequester = remember { FocusRequester() }
         var needsCategoryFocus by remember { mutableStateOf(false) }
@@ -285,35 +285,37 @@ internal fun SettingsScreen(
                     }
                     SettingsPage.PICTURE -> VideoDiagnosticsPanel(videoDiagnostics)
                     SettingsPage.SYSTEM -> {
-                        SettingsAction(
-                            title = if (isTvMode) "TV-läge" else "Telefon-läge",
-                            subtitle = if (isTvMode) "Anpassat för fjärrkontroll" else "Anpassat för pekskärm",
-                            icon = if (isTvMode) Icons.Default.Tv else Icons.Default.Smartphone,
-                            value = if (isTvMode) "TV" else "MOBIL",
-                            onClick = { onToggleTvMode(!isTvMode) }
-                        )
-                        val title = when {
-                            appUpdateVersion != null -> "Uppdatering tillgänglig: $appUpdateVersion"
-                            isAppUpToDate -> "Du har senaste versionen"
-                            appUpdateError != null -> appUpdateError
-                            else -> "Sök efter uppdatering"
-                        }
-                        val subtitle = when {
-                            appUpdateVersion != null -> "Klicka för att ladda ner och installera"
-                            isAppUpToDate -> "Ingen nyare version hittades"
-                            appUpdateError != null -> "Tryck för att försöka igen"
-                            else -> "Kontrollera om det finns en ny version av MMTV"
-                        }
-
-                        SettingsAction(
-                            title = title,
-                            subtitle = subtitle,
-                            icon = if (appUpdateVersion != null) Icons.Default.SystemUpdate else Icons.Default.Update,
-                            isLoading = isCheckingForAppUpdate,
-                            onClick = {
-                                if (appUpdateVersion != null) onStartUpdate() else onCheckForUpdate()
+                        if (!BuildConfig.IS_DEV) {
+                            SettingsAction(
+                                title = if (isTvMode) "TV-läge" else "Telefon-läge",
+                                subtitle = if (isTvMode) "Anpassat för fjärrkontroll" else "Anpassat för pekskärm",
+                                icon = if (isTvMode) Icons.Default.Tv else Icons.Default.Smartphone,
+                                value = if (isTvMode) "TV" else "MOBIL",
+                                onClick = { onToggleTvMode(!isTvMode) }
+                            )
+                            val title = when {
+                                appUpdateVersion != null -> "Uppdatering tillgänglig: $appUpdateVersion"
+                                isAppUpToDate -> "Du har senaste versionen"
+                                appUpdateError != null -> appUpdateError
+                                else -> "Sök efter uppdatering"
                             }
-                        )
+                            val subtitle = when {
+                                appUpdateVersion != null -> "Klicka för att ladda ner och installera"
+                                isAppUpToDate -> "Ingen nyare version hittades"
+                                appUpdateError != null -> "Tryck för att försöka igen"
+                                else -> "Kontrollera om det finns en ny version av MMTV"
+                            }
+
+                            SettingsAction(
+                                title = title,
+                                subtitle = subtitle,
+                                icon = if (appUpdateVersion != null) Icons.Default.SystemUpdate else Icons.Default.Update,
+                                isLoading = isCheckingForAppUpdate,
+                                onClick = {
+                                    if (appUpdateVersion != null) onStartUpdate() else onCheckForUpdate()
+                                }
+                            )
+                        }
                         SettingsAction(
                             title = "Byt serveradress",
                             subtitle = host,

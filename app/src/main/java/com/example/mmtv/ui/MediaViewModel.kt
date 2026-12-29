@@ -136,9 +136,11 @@ class MediaViewModel(
     private var homeLiveChannelsJob: Job? = null
 
     var isInPipMode by mutableStateOf(false)
-    var isTvMode by mutableStateOf(sessionManager.getTvMode())
+    var isTvMode by mutableStateOf(!BuildConfig.IS_DEV && sessionManager.getTvMode())
+        private set
 
     fun toggleTvMode(enabled: Boolean) {
+        if (BuildConfig.IS_DEV) return
         isTvMode = enabled
         sessionManager.setTvMode(enabled)
     }
@@ -848,7 +850,8 @@ class MediaViewModel(
             InitialLivePlaybackSelection(initialChannel, fallbackChannel, allChannels)
         }
 
-    private var loggingIn = false
+    var loggingIn by mutableStateOf(false)
+        private set
 
     suspend fun login(h: String, u: String, p: String, agent: String?): Boolean {
         if (loggingIn) return false
@@ -2082,10 +2085,12 @@ class MediaViewModel(
     private val updateManager = com.example.mmtv.util.UpdateManager(context.applicationContext)
 
     fun restoreAppUpdate(onResult: (com.example.mmtv.util.UpdateInstallResult) -> Unit) {
+        if (BuildConfig.IS_DEV) return
         if (updateManager.hasPendingDownload()) startAppUpdate(onResult)
     }
 
     fun checkForAppUpdate() {
+        if (BuildConfig.IS_DEV) return
         viewModelScope.launch {
             isCheckingForAppUpdate = true
             isAppUpToDate = false
@@ -2101,6 +2106,7 @@ class MediaViewModel(
     fun startAppUpdate(
         onResult: (com.example.mmtv.util.UpdateInstallResult) -> Unit = {}
     ) {
+        if (BuildConfig.IS_DEV) return
         if (isDownloadingAppUpdate) return
         val info = appUpdateInfo
         if (info == null && !updateManager.hasPendingDownload()) return

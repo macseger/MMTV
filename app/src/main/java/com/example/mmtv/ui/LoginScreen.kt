@@ -35,6 +35,11 @@ fun LoginScreen(viewModel: MediaViewModel, onLogin: (String, String, String, Str
         return
     }
 
+    if (com.example.mmtv.BuildConfig.IS_DEV) {
+        MobileLogin(viewModel, onLogin)
+        return
+    }
+
     var host by remember { mutableStateOf("") }
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }

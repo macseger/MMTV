@@ -71,6 +71,19 @@ fun PpvScreen(
         listState.scrollToItem(0)
     }
 
+    if (com.example.mmtv.BuildConfig.IS_DEV) {
+        Column(Modifier.fillMaxSize()) {
+            MobileCategories(groupedList.size, selectedCategoryIndex,
+                { groupedList[it].title ?: "Kategori" }) { selectedCategoryIndex = it }
+            LazyColumn(state = listState) {
+                items(selectedCategory?.items.orEmpty(), key = { it.id }) { media ->
+                    PpvItem(media, viewModel, onClick = { onMediaSelected(media) })
+                }
+            }
+        }
+        return
+    }
+
     var isSidebarFocused by remember { mutableStateOf(false) }
 
     Row(modifier = Modifier

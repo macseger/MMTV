@@ -437,6 +437,53 @@ class MainActivity : AppCompatActivity() {
                             )
                         }
 
+                        val navigateSection: (String) -> Unit = { dest ->
+                            if (dest == "home" || dest == "live" || dest == "movies" || dest == "series") {
+                                explicitSectionRoute = dest
+                                sectionEntryToken++
+                                when (dest) {
+                                    "live" -> sharedViewModel.lastLiveCategoryIndex = 0
+                                    "movies" -> {
+                                        sharedViewModel.lastMovieCategoryIndex = -1
+                                        sharedViewModel.lastMovieCategoryKey = VodCategoryKey.All
+                                    }
+                                    "series" -> {
+                                        sharedViewModel.lastSeriesCategoryIndex = -1
+                                        sharedViewModel.lastSeriesCategoryKey = VodCategoryKey.All
+                                    }
+                                }
+                            }
+                            navController.navigate(dest) {
+                                popUpTo("home") { saveState = true }
+                                launchSingleTop = true
+                                restoreState = true
+                            }
+                        }
+                        val startLive: () -> Unit = {
+                            val entryToken = ++initialLiveStartToken
+                            lifecycleScope.launch {
+                                val selection = sharedViewModel.resolveInitialLivePlayback(
+                                    sharedViewModel.uiState.history
+                                ) ?: return@launch
+                                if (entryToken != initialLiveStartToken) return@launch
+
+                                sharedViewModel.lastLiveCategoryIndex = 0
+                                initialLiveStartState = InitialLiveStartState(
+                                    playlist = selection.allChannels,
+                                    fallbackChannel = selection.fallbackChannel,
+                                    currentAttemptChannelId = selection.initialChannel.id,
+                                    attemptCount = 1
+                                )
+                                playMedia(
+                                    navController,
+                                    selection.initialChannel,
+                                    sessionManager,
+                                    sharedViewModel,
+                                    selection.allChannels
+                                )
+                            }
+                        }
+                        val mobileBars = BuildConfig.IS_DEV && showTopBar && currentRoute != null
                         Scaffold(
                             modifier = Modifier.onKeyEvent { 
                                 if (it.key == Key.Back && it.type == KeyEventType.KeyDown) {
@@ -447,57 +494,15 @@ class MainActivity : AppCompatActivity() {
                                 } else false
                             },
                             topBar = {
-                                if (showTopBar) {
+                                if (mobileBars) {
+                                    MobileHeader(currentRoute, navigateSection, sharedViewModel::refreshTvChannels, startLive)
+                                } else if (!BuildConfig.IS_DEV && showTopBar) {
                                     TopBar(
                                         onRefreshTv = if (currentRoute == "home") {
                                             sharedViewModel::refreshTvChannels
                                         } else null,
-                                        onNavigate = { dest -> 
-                                            if (dest == "home" || dest == "live" || dest == "movies" || dest == "series") {
-                                                explicitSectionRoute = dest
-                                                sectionEntryToken++
-                                                when (dest) {
-                                                    "live" -> sharedViewModel.lastLiveCategoryIndex = 0
-                                                    "movies" -> {
-                                                        sharedViewModel.lastMovieCategoryIndex = -1
-                                                        sharedViewModel.lastMovieCategoryKey = VodCategoryKey.All
-                                                    }
-                                                    "series" -> {
-                                                        sharedViewModel.lastSeriesCategoryIndex = -1
-                                                        sharedViewModel.lastSeriesCategoryKey = VodCategoryKey.All
-                                                    }
-                                                }
-                                            }
-                                            navController.navigate(dest) {
-                                                popUpTo("home") { saveState = true }
-                                                launchSingleTop = true
-                                                restoreState = true
-                                            }
-                                        },
-                                        onLiveTvClick = {
-                                            val entryToken = ++initialLiveStartToken
-                                            lifecycleScope.launch {
-                                                val selection = sharedViewModel.resolveInitialLivePlayback(
-                                                    sharedViewModel.uiState.history
-                                                ) ?: return@launch
-                                                if (entryToken != initialLiveStartToken) return@launch
-
-                                                sharedViewModel.lastLiveCategoryIndex = 0
-                                                initialLiveStartState = InitialLiveStartState(
-                                                    playlist = selection.allChannels,
-                                                    fallbackChannel = selection.fallbackChannel,
-                                                    currentAttemptChannelId = selection.initialChannel.id,
-                                                    attemptCount = 1
-                                                )
-                                                playMedia(
-                                                    navController,
-                                                    selection.initialChannel,
-                                                    sessionManager,
-                                                    sharedViewModel,
-                                                    selection.allChannels
-                                                )
-                                            }
-                                        },
+                                        onNavigate = navigateSection,
+                                        onLiveTvClick = startLive,
                                         searchQuery = sharedViewModel.searchQuery,
                                         onSearchQueryChange = { sharedViewModel.searchQuery = it },
                                         homeModifier = Modifier
@@ -516,9 +521,13 @@ class MainActivity : AppCompatActivity() {
                                     )
                                 }
                             },
+                            bottomBar = {
+                                if (mobileBars) MobileTabs(currentRoute, navigateSection, topBarHomeFocusRequester)
+                            },
                             containerColor = Color.Black
                         ) { paddingValues ->
-                            Box(modifier = Modifier.fillMaxSize().padding(paddingValues)) {
+                            val body = Modifier.fillMaxSize().padding(paddingValues)
+                            Box(modifier = if (BuildConfig.IS_DEV) body.consumeWindowInsets(paddingValues) else body) {
                                 NavHost(navController = navController, startDestination = startDest) {
                                     // ... composables ...
                                     composable("login") {
@@ -534,31 +543,42 @@ class MainActivity : AppCompatActivity() {
                                         )
                                     }
                                     
-                                    composable("home") {
-                                        HomeScreen(
-                                            viewModel = sharedViewModel,
-                                            onNavigate = { dest -> navController.navigate(dest) },
-                                            resetToTopToken = if (explicitSectionRoute == "home") sectionEntryToken else 0,
-                                            onMediaSelected = { media ->
-                                                sharedViewModel.addToHistory(media)
-                                                if (media.type == MediaType.LIVE) {
-                                                    // Hitta kanalens original-kategori och sätt den som aktiv
-                                                    sharedViewModel.setLiveCategoryByMediaId(media.id)
+                                    val selectHomeMedia: (com.example.mmtv.model.MediaSource) -> Unit = { media ->
+                                        sharedViewModel.addToHistory(media)
+                                        if (media.type == MediaType.LIVE) {
+                                            // Hitta kanalens original-kategori och sätt den som aktiv
+                                            sharedViewModel.setLiveCategoryByMediaId(media.id)
 
-                                                    val currentPlaylist = sharedViewModel.uiState.liveStreamsGrouped.getOrNull(sharedViewModel.lastLiveCategoryIndex)?.items ?: emptyList()
-                                                    playMedia(navController, media, sessionManager, sharedViewModel, currentPlaylist)
-                                                } else if (media.type == MediaType.SERIES) {
-                                                    lifecycleScope.launch {
-                                                        sharedViewModel.selectedMedia = sharedViewModel.resolveMediaForDetails(media)
-                                                        navController.navigate("details")
-                                                    }
-                                                } else {
-                                                    sharedViewModel.selectedMedia = media
-                                                    navController.navigate("details")
-                                                }
-                                            },
-                                            topBarFocusRequester = topBarHomeFocusRequester
-                                        )
+                                            val currentPlaylist = sharedViewModel.uiState.liveStreamsGrouped.getOrNull(sharedViewModel.lastLiveCategoryIndex)?.items ?: emptyList()
+                                            playMedia(navController, media, sessionManager, sharedViewModel, currentPlaylist)
+                                        } else if (media.type == MediaType.SERIES) {
+                                            lifecycleScope.launch {
+                                                sharedViewModel.selectedMedia = sharedViewModel.resolveMediaForDetails(media)
+                                                navController.navigate("details")
+                                            }
+                                        } else {
+                                            sharedViewModel.selectedMedia = media
+                                            navController.navigate("details")
+                                        }
+                                    }
+                                    if (BuildConfig.IS_DEV) {
+                                        composable("favorites") {
+                                            MobileFavorites(sharedViewModel, selectHomeMedia)
+                                        }
+                                    }
+                                    composable("home") {
+                                        val reset = if (explicitSectionRoute == "home") sectionEntryToken else 0
+                                        if (BuildConfig.IS_DEV) {
+                                            MobileHome(sharedViewModel, reset, selectHomeMedia, navigateSection)
+                                        } else {
+                                            HomeScreen(
+                                                viewModel = sharedViewModel,
+                                                onNavigate = { dest -> navController.navigate(dest) },
+                                                resetToTopToken = reset,
+                                                onMediaSelected = selectHomeMedia,
+                                                topBarFocusRequester = topBarHomeFocusRequester
+                                            )
+                                        }
                                     }
 
                                     composable("ppv") {

@@ -334,15 +334,7 @@ fun MediaListScreen(
                 }) { selectedCategoryIndex = it }
                 LazyColumn(state = listState) {
                     items(selectedCategory?.items.orEmpty(), key = { it.id }) { media ->
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            TvChannelItem(media, viewModel, Modifier.weight(1f),
-                                onClick = { onMediaSelected(media) },
-                                onToggleFavorite = { mediaToShowMenu = media })
-                            IconButton({ mediaToShowMenu = media }) {
-                                Icon(if (media.isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                                    "Ändra favorit", tint = MaterialTheme.colorScheme.primary)
-                            }
-                        }
+                        MobileLiveRow(media, viewModel, { onMediaSelected(media) }, { mediaToShowMenu = media })
                     }
                 }
             }
@@ -421,31 +413,15 @@ fun MediaListScreen(
             }
             val loading = mediaType != null && viewModel.loadingCategory == (mediaType to loadingKey)
             Column(Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
-                var expanded by remember { mutableStateOf(false) }
                 fun label(category: VodCategoryDefinition) = when (category.key) {
                     VodCategoryKey.History -> "Historik"
                     VodCategoryKey.Favorites -> "Favoriter"
                     else -> categoryDisplayTitle(category.title, null, false)
                 }
-                Box {
-                    OutlinedButton({ expanded = true }, Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                        shape = RoundedCornerShape(14.dp)) {
-                        Text(selectedVodCategory?.let(::label) ?: "Välj kategori", Modifier.weight(1f))
-                        Icon(Icons.Default.ArrowDropDown, "Välj kategori")
-                    }
-                    DropdownMenu(expanded, { expanded = false }, Modifier.widthIn(max = 340.dp)) {
-                        vodCategories.forEach { category ->
-                            DropdownMenuItem(text = {
-                                Text(label(category), color = if (category.key == selectedVodCategoryKey)
-                                    MaterialTheme.colorScheme.primary else Color.White)
-                            }, onClick = {
-                                expanded = false
-                                restoreInitialVodMedia = false
-                                selectedVodCategoryKey = category.key
-                                onVodCategorySelected(category.key)
-                            })
-                        }
-                    }
+                MobileCategoryDropdown(vodCategories, selectedVodCategory, ::label) { category ->
+                    restoreInitialVodMedia = false
+                    selectedVodCategoryKey = category.key
+                    onVodCategorySelected(category.key)
                 }
                 if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
                 BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -659,21 +635,26 @@ fun MediaListScreen(
     // Dialogs remain the same...
     if (mediaToShowMenu != null) {
         val media = mediaToShowMenu!!
-        AlertDialog(
-            onDismissRequest = { mediaToShowMenu = null },
-            title = { Text(media.title ?: "Alternativ", color = MaterialTheme.colorScheme.primary) },
-            text = { Text(if (media.isFavorite) "Vill du ta bort från favoriter?" else "Vill du lägga till i favoriter?", color = Color.White) },
-            containerColor = Color(0xFF121212),
-            confirmButton = {
-                Button(onClick = { onToggleFavorite(media); mediaToShowMenu = null }) {
-                    Text(if (media.isFavorite) "Ta bort" else "Lägg till")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { mediaToShowMenu = null }) { Text("Avbryt") }
-            }
-        )
+        FavoriteDialog(media, onToggleFavorite) { mediaToShowMenu = null }
     }
+}
+
+@Composable
+internal fun FavoriteDialog(media: MediaSource, onToggleFavorite: (MediaSource) -> Unit, dismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = { dismiss() },
+        title = { Text(media.title ?: "Alternativ", color = MaterialTheme.colorScheme.primary) },
+        text = { Text(if (media.isFavorite) "Vill du ta bort från favoriter?" else "Vill du lägga till i favoriter?", color = Color.White) },
+        containerColor = Color(0xFF121212),
+        confirmButton = {
+            Button(onClick = { onToggleFavorite(media); dismiss() }) {
+                Text(if (media.isFavorite) "Ta bort" else "Lägg till")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = { dismiss() }) { Text("Avbryt") }
+        }
+    )
 }
 
 @Composable
@@ -904,18 +885,60 @@ private fun VodCategoryTab(
 }
 
 @Composable
+internal fun <T> MobileCategoryDropdown(
+    categories: List<T>, selected: T?, label: (T) -> String, choose: (T) -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        OutlinedButton({ expanded = true }, Modifier.fillMaxWidth().heightIn(min = 48.dp),
+            shape = RoundedCornerShape(14.dp)) {
+            Text(selected?.let(label) ?: "Välj kategori", Modifier.weight(1f))
+            Icon(Icons.Default.ArrowDropDown, "Välj kategori")
+        }
+        DropdownMenu(expanded, { expanded = false }, Modifier.widthIn(max = 340.dp)) {
+            categories.forEach { category ->
+                DropdownMenuItem(text = {
+                    Text(label(category), color = if (category == selected)
+                        MaterialTheme.colorScheme.primary else Color.White)
+                }, onClick = {
+                    expanded = false
+                    choose(category)
+                })
+            }
+        }
+    }
+}
+
+@Composable
+internal fun MobileLiveRow(
+    media: MediaSource, viewModel: MediaViewModel, play: () -> Unit, favorite: () -> Unit,
+    localOnly: Boolean = false, program: EpgListing? = null
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        TvChannelItem(media, viewModel, Modifier.weight(1f), onClick = play, onToggleFavorite = favorite,
+            localOnly = localOnly, localProgram = program)
+        IconButton(favorite) {
+            Icon(if (media.isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                "Ändra favorit", tint = MaterialTheme.colorScheme.primary)
+        }
+    }
+}
+
+@Composable
 fun TvChannelItem(
     media: MediaSource, 
     viewModel: MediaViewModel, // Ta in ViewModel direkt för effektivare datahämtning
     modifier: Modifier = Modifier, 
     onClick: () -> Unit,
-    onToggleFavorite: () -> Unit
+    onToggleFavorite: () -> Unit,
+    localOnly: Boolean = false,
+    localProgram: EpgListing? = null
 ) {
     var hasFocus by remember { mutableStateOf(false) }
     
     val displayIcon = viewModel.getIconForId(media.id, media.type, media.title) ?: media.icon
-    if (media.type == MediaType.LIVE) LaunchedEffect(media.id) { viewModel.observeGuide(media.id) }
-    val epg = viewModel.getEpgForId(media.id, media.type, media.title)
+    if (!localOnly && media.type == MediaType.LIVE) LaunchedEffect(media.id) { viewModel.observeGuide(media.id) }
+    val epg = if (localOnly) localProgram else viewModel.getEpgForId(media.id, media.type, media.title)
 
     // Skippa animateColorAsState för "instant" känsla på TV
     val backgroundColor = if (hasFocus) viewModel.currentThemeColor.copy(alpha = 0.7f) else Color.Transparent
@@ -945,7 +968,13 @@ fun TvChannelItem(
                 contentAlignment = Alignment.Center
             ) {
                 AsyncImage(
-                    model = displayIcon,
+                    model = if (localOnly) {
+                        val context = androidx.compose.ui.platform.LocalContext.current
+                        remember(displayIcon, context) {
+                            coil.request.ImageRequest.Builder(context).data(displayIcon)
+                                .networkCachePolicy(coil.request.CachePolicy.DISABLED).build()
+                        }
+                    } else displayIcon,
                     contentDescription = null,
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Fit

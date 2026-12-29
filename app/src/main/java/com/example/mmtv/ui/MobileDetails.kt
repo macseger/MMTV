@@ -71,7 +71,8 @@ internal fun MobileDetails(
                     style = MaterialTheme.typography.bodyMedium)
                 Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                     val target = resume?.first ?: seasons[firstPlayable]?.firstOrNull()
-                    Button({ play(target) }, Modifier.weight(1f).heightIn(min = 48.dp),
+                    val playWidth = if (compact) Modifier.widthIn(min = 136.dp, max = 240.dp) else Modifier.weight(1f)
+                    Button({ play(target) }, playWidth.heightIn(min = 48.dp),
                         enabled = !series || (!loading && target != null), shape = RoundedCornerShape(14.dp),
                         colors = ButtonDefaults.buttonColors(contentColor = Color.Black)) {
                         Icon(Icons.Default.PlayArrow, null)
@@ -120,7 +121,13 @@ internal fun MobileDetails(
                             if (!ep.info?.icon.isNullOrBlank()) AsyncImage(ep.info?.icon, null,
                                 Modifier.size(72.dp, 44.dp), contentScale = ContentScale.Crop)
                             Column(Modifier.weight(1f)) {
-                                Text("${ep.episodeNumber ?: index + 1} · ${ep.title.orEmpty()}", style = MaterialTheme.typography.titleSmall)
+                                val number = ep.episodeNumber ?: index + 1
+                                val title = remember(ep.title, media.title, metadata.releaseDate, season, number) {
+                                    mobileEpisodeTitle(ep.title, media.title, metadata.releaseDate?.take(4),
+                                        ep.seasonNumber ?: season.toIntOrNull(), number)
+                                }
+                                Text(if (title.isBlank()) "Avsnitt $number" else "$number · $title",
+                                    style = MaterialTheme.typography.titleSmall)
                                 ep.info?.duration?.let { Text(it, color = accent, style = MaterialTheme.typography.labelSmall) }
                                 ep.info?.plot?.let { Text(it, style = MaterialTheme.typography.bodySmall,
                                     color = Color.LightGray, maxLines = 2, overflow = TextOverflow.Ellipsis) }

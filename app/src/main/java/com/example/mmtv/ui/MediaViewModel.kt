@@ -941,6 +941,19 @@ class MediaViewModel(
         }
     }
 
+    // PPV projects the same local LIVE rows as "Alla kanaler". Category headers
+    // can exist before a single channel has been materialized in uiState.
+    internal suspend fun readMobilePpv(selected: Set<String>): List<GroupedMedia> = withContext(Dispatchers.IO) {
+        if (selected.isEmpty()) return@withContext emptyList()
+        val categories = mediaDao.getCategoriesByType(MediaType.LIVE)
+            .filter { it.categoryId in selected }
+            .map { GroupedMedia(it.categoryName, emptyList(), it.categoryId) }
+        val channels = mediaDao.getMediaByType(MediaType.LIVE)
+            .filter { it.categoryId in selected }
+            .map { it.toMediaSource() }
+        mobilePpvGroups(categories, channels, selected)
+    }
+
     private suspend fun publishStartupCatalog(catalog: Map<MediaType, List<GroupedMedia>>) {
         val selection = MediaType.entries.associateWith(sessionManager::getSyncCategories)
         val allFavs = withContext(Dispatchers.IO) { mediaDao.getFavorites() }

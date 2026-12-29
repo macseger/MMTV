@@ -380,7 +380,10 @@ fun PlayerScreen(
             val episodeNumber = currentEpisode.episodeNumber?.takeIf { it > 0 }
                 ?: (episodeIndex + 1).takeIf { episodeIndex >= 0 }
             val seasonNumber = currentEpisode.seasonNumber ?: seasonEntry?.key?.toIntOrNull()
-            val episodeTitle = currentEpisode.title.nonBlankValue()
+            val episodeTitle = if (com.example.mmtv.BuildConfig.IS_DEV && episodeNumber != null) {
+                mobileEpisodeTitle(currentEpisode.title, matchingSeriesInfo?.info?.name ?: media?.title,
+                    matchingSeriesInfo?.info?.releaseDate?.take(4), seasonNumber, episodeNumber).nonBlankValue()
+            } else currentEpisode.title.nonBlankValue()
             buildList {
                 if (seasonNumber != null) add("Säsong $seasonNumber")
                 if (episodeNumber != null) add("Avsnitt $episodeNumber")
@@ -1384,7 +1387,13 @@ fun PlayerScreen(
                     quickInfoFocusTarget = QuickInfoFocusTarget.TV_TABLE
                     overlayState = OverlayState.QUICK_INFO
                 },
-                channels = { overlayState = OverlayState.CATEGORIES },
+                channels = {
+                    val all = categories.indexOfFirst { it.categoryId == "ALL_CHANNELS" }
+                    if (all >= 0) {
+                        onCategorySelected(all)
+                        overlayState = OverlayState.CHANNELS
+                    } else overlayState = OverlayState.CATEGORIES
+                },
                 timeline = {
                     viewModel.prepareFavoriteTimeline()
                     overlayState = OverlayState.FAVORITE_TIMELINE
@@ -1452,7 +1461,20 @@ fun PlayerScreen(
         }
 
         // --- PHONE MODE CAST BUTTON ---
-        if (!viewModel.isTvMode && !cinemaPanel) {
+        if (com.example.mmtv.BuildConfig.IS_DEV && !cinemaPanel && overlayState == OverlayState.NONE && !pictureOpen) {
+            BoxWithConstraints(Modifier.fillMaxSize()) {
+                val format = videoFormat
+                val ratio = forcedVideoAspectRatio ?: format?.takeIf { it.width > 0 && it.height > 0 }?.let {
+                    it.width.toFloat() * it.pixelWidthHeightRatio / it.height
+                }?.takeIf { it.isFinite() && it > 0f } ?: (16f / 9f)
+                val portrait = maxHeight > maxWidth
+                val fit = isLiveStream || videoResizeMode == VideoResizeMode.FIT || forcedVideoAspectRatio != null
+                val videoTop = if (fit) (maxHeight - maxWidth / ratio) / 2 else 0.dp
+                val top = if (portrait) (videoTop - 52.dp).coerceAtLeast(8.dp) else 32.dp
+                CastButton(Modifier.align(Alignment.TopEnd).padding(top = top,
+                    end = if (portrait) 12.dp else 32.dp).size(40.dp))
+            }
+        } else if (!com.example.mmtv.BuildConfig.IS_DEV && !viewModel.isTvMode) {
             Box(modifier = Modifier.fillMaxSize().padding(32.dp)) {
                 CastButton(modifier = Modifier.size(40.dp).align(Alignment.TopEnd))
             }

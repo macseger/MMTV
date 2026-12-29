@@ -9,6 +9,7 @@ import com.google.android.gms.cast.CastMediaControlIntent
 class CastOptionsProvider : OptionsProvider {
     override fun getCastOptions(context: Context): CastOptions {
         return CastOptions.Builder()
+            .apply { if (com.example.mmtv.BuildConfig.IS_DEV) setStopReceiverApplicationWhenEndingSession(true) }
             .setReceiverApplicationId("CC1AD845") // Default Media Receiver ID
             .build()
     }

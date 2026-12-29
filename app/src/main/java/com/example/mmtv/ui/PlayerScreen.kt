@@ -1,5 +1,6 @@
 package com.example.mmtv.ui
 
+import kotlinx.coroutines.flow.first
 import android.net.Uri
 import android.util.Log
 import com.example.mmtv.ui.theme.AccentColor
@@ -164,6 +165,20 @@ fun PlayerScreen(
     }
     val isTimelinePlayback = media != null && (media.type != MediaType.LIVE || isCatchupPlayback)
     val exoPlayer = remember(isLiveStream) { viewModel.getOrInitializePlayer(isLiveStream) }
+
+    val cast = if (com.example.mmtv.BuildConfig.IS_DEV) {
+        remember(url) { MobileCast(context.applicationContext, url, mobileLive) }
+    } else null
+    if (cast != null) {
+        DisposableEffect(cast) {
+            cast.attach()
+            onDispose { cast.dispose() }
+        }
+        if (cast.remote) {
+            CastControls(cast)
+            return
+        }
+    }
 
     val showPlaybackDetails = remember { sessionManager.getShowPlaybackDetails() }
     val owner = remember(exoPlayer, url) { PlaybackTraffic() }
@@ -461,6 +476,26 @@ fun PlayerScreen(
     val isSideOverlayVisible by remember { derivedStateOf { overlayState == OverlayState.CHANNELS || overlayState == OverlayState.CATEGORIES } }
 
     val currentPlaybackId = media?.playbackKey(if (isSeries) currentEpisode else null)
+    if (cast != null) SideEffect {
+        cast.saveProgress = { ms, length ->
+            currentPlaybackId?.let { sessionManager.savePlaybackPosition(it, ms, length) }
+        }
+        cast.ready = { if (mobileLive) media?.id?.let(onInitialLivePlaybackReady) }
+        cast.takeLocal = {
+            val prepared = viewModel.ownsPlayback(owner) && exoPlayer.mediaItemCount > 0
+            val position = if (prepared) exoPlayer.currentPosition else
+                currentPlaybackId?.let(sessionManager::getPlaybackPosition) ?: 0L
+            val item = CastItem(
+                presentationTitle ?: "MMTV", currentEpisodeLabel, currentEpisode?.seasonNumber,
+                currentEpisode?.episodeNumber, exoPlayer.videoFormat?.containerMimeType,
+                position.coerceAtLeast(0), if (prepared) exoPlayer.duration else 0L,
+                !prepared || exoPlayer.playWhenReady || pausedByControls
+            )
+            viewModel.endPlayback(owner)
+            item
+        }
+    }
+
 
     // --- FEEDBACK STATES ---
     var showFavoriteFeedback by remember { mutableStateOf(false) }
@@ -707,6 +742,11 @@ fun PlayerScreen(
     }
 
     LaunchedEffect(owner) {
+        val returning = cast?.consumeReturn()
+        if (returning != null) {
+            lifecycleOwner.lifecycle.currentStateFlow.first { it.isAtLeast(Lifecycle.State.RESUMED) }
+        }
+        if (cast?.remote == true) return@LaunchedEffect
         viewModel.beginPlayback(owner)
         if (!viewModel.ownsPlayback(owner)) return@LaunchedEffect
         isCurrentMediaSeekable = false
@@ -725,14 +765,16 @@ fun PlayerScreen(
         // Coalesce rapid channel changes. Outgoing navigation entries may still be composed.
         delay(if (isLiveStream) 200 else 150)
         if (!viewModel.ownsPlayback(owner)) return@LaunchedEffect
+        cast?.checkExistingSession()
+        if (cast?.remote == true || !viewModel.ownsPlayback(owner)) return@LaunchedEffect
         viewModel.preparePlayback(owner, mediaItem, currentPlaybackId)
         viewModel.updateThemeColorFromIcon(media?.icon)
         if (media?.type != MediaType.LIVE) {
-            val savedPos = currentPlaybackId?.let(sessionManager::getPlaybackPosition) ?: 0L
+            val savedPos = returning?.position ?: currentPlaybackId?.let(sessionManager::getPlaybackPosition) ?: 0L
             if (savedPos > 0) exoPlayer.seekTo(savedPos)
         }
         exoPlayer.prepare()
-        exoPlayer.play()
+        if (returning?.playing == false) exoPlayer.pause() else exoPlayer.play()
     }
 
     DisposableEffect(exoPlayer, url) {

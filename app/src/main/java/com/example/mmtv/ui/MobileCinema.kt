@@ -79,7 +79,7 @@ internal fun MobileCinema(
 }
 
 @Composable
-private fun CinemaTimeline(
+internal fun CinemaTimeline(
     position: Long, duration: Long, hint: String, focus: FocusRequester,
     seekTo: (Long) -> Unit, scrubbing: (Boolean) -> Unit
 ) {

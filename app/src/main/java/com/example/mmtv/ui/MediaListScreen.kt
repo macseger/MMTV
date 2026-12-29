@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.History
@@ -409,6 +410,56 @@ fun MediaListScreen(
                         val displayIcon = viewModel.getIconForId(media.id, media.type, media.title) ?: media.icon
                         
                         LiveDetailPane(media = media, currentEpg = currentEpg, nextEpg = nextEpg, displayIcon = displayIcon)
+                    }
+                }
+            }
+        } else if (com.example.mmtv.BuildConfig.IS_DEV) {
+            val loadingKey = when (val key = selectedVodCategoryKey) {
+                VodCategoryKey.All -> "__ALL_VOD__"
+                is VodCategoryKey.Provider -> key.categoryId
+                else -> key.stableValue
+            }
+            val loading = mediaType != null && viewModel.loadingCategory == (mediaType to loadingKey)
+            Column(Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
+                var expanded by remember { mutableStateOf(false) }
+                fun label(category: VodCategoryDefinition) = when (category.key) {
+                    VodCategoryKey.History -> "Historik"
+                    VodCategoryKey.Favorites -> "Favoriter"
+                    else -> categoryDisplayTitle(category.title, null, false)
+                }
+                Box {
+                    OutlinedButton({ expanded = true }, Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        shape = RoundedCornerShape(14.dp)) {
+                        Text(selectedVodCategory?.let(::label) ?: "Välj kategori", Modifier.weight(1f))
+                        Icon(Icons.Default.ArrowDropDown, "Välj kategori")
+                    }
+                    DropdownMenu(expanded, { expanded = false }, Modifier.widthIn(max = 340.dp)) {
+                        vodCategories.forEach { category ->
+                            DropdownMenuItem(text = {
+                                Text(label(category), color = if (category.key == selectedVodCategoryKey)
+                                    MaterialTheme.colorScheme.primary else Color.White)
+                            }, onClick = {
+                                expanded = false
+                                restoreInitialVodMedia = false
+                                selectedVodCategoryKey = category.key
+                                onVodCategorySelected(category.key)
+                            })
+                        }
+                    }
+                }
+                if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+                BoxWithConstraints(Modifier.fillMaxSize()) {
+                    val columns = if (androidx.compose.ui.platform.LocalConfiguration.current.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE) maxOf(4, (maxWidth / 125.dp).toInt()) else 3
+                    LazyVerticalGrid(GridCells.Fixed(columns), state = gridState, modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(9.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                        if (!loading || selectedVodCategoryKey != VodCategoryKey.All) {
+                            itemsIndexed(selectedVodItems, key = { _, media -> media.id }) { _, media ->
+                                MediaCard(media, viewModel, Modifier.fillMaxWidth(), showVodRating = true,
+                                    onClick = { onMediaSelected(media) }, onToggleFavorite = { mediaToShowMenu = media })
+                            }
+                        }
                     }
                 }
             }
@@ -958,6 +1009,7 @@ fun MediaCard(
     onToggleFavorite: () -> Unit
 ) {
     var hasFocus by remember { mutableStateOf(false) }
+    val compactPoster = com.example.mmtv.BuildConfig.IS_DEV && showVodRating
     val localRating = remember(media.rating) {
         media.rating
             ?.trim()
@@ -994,7 +1046,7 @@ fun MediaCard(
         Card(
             modifier = Modifier
                 .fillMaxWidth()
-                .aspectRatio(0.67f)
+                .aspectRatio(if (compactPoster) 2f / 3f else 0.67f)
                 .border(
                     width = if (hasFocus) 3.dp else 0.dp,
                     color = if (hasFocus) Color.White else Color.Transparent,
@@ -1040,11 +1092,11 @@ fun MediaCard(
                 text = media.title ?: "",
                 style = MaterialTheme.typography.bodySmall.copy(
                     fontWeight = if (hasFocus) FontWeight.Bold else FontWeight.Normal,
-                    fontSize = if (showVodRating) 16.sp else 11.sp,
-                    lineHeight = if (showVodRating) 19.sp else 14.sp
+                    fontSize = if (compactPoster) 12.sp else if (showVodRating) 16.sp else 11.sp,
+                    lineHeight = if (compactPoster) 15.sp else if (showVodRating) 19.sp else 14.sp
                 ),
-                color = if (hasFocus) Color.White else Color.Gray,
-                maxLines = 2,
+                color = if (hasFocus || compactPoster) Color.White else Color.Gray,
+                maxLines = if (compactPoster) Int.MAX_VALUE else 2,
                 overflow = TextOverflow.Ellipsis,
                 textAlign = TextAlign.Center
             )

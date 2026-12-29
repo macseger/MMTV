@@ -158,6 +158,7 @@ fun PlayerScreen(
     val playbackPathSegments = remember(url) { Uri.parse(Uri.decode(url)).pathSegments }
     val isActualLiveRoute = playbackPathSegments.any { it.equals("live", ignoreCase = true) }
     val isCatchupPlayback = isLiveStream && playbackPathSegments.any { it.equals("timeshift", ignoreCase = true) }
+    val mobileLive = com.example.mmtv.BuildConfig.IS_DEV && isLiveStream && !isCatchupPlayback
     if (isLiveStream && !isCatchupPlayback) {
         LaunchedEffect(media.id) { viewModel.observeGuide(media.id, current = true) }
     }
@@ -472,8 +473,9 @@ fun PlayerScreen(
     LaunchedEffect(returningToPicture) {
         if (returningToPicture) {
             pictureFocus.safeFocus()
-            if (isQuickInfoVisible) resetAutoHideTimer()
-            else if (isPlaying) {
+            if (isQuickInfoVisible) {
+                if (!mobileLive) resetAutoHideTimer()
+            } else if (isPlaying) {
                 showSeekFeedback = true
                 seekJob?.cancel()
                 seekJob = scope.launch { delay(3000); showSeekFeedback = false }
@@ -859,6 +861,7 @@ fun PlayerScreen(
             OverlayState.CATEGORIES -> Unit
             OverlayState.CHANNELS -> Unit
             OverlayState.QUICK_INFO -> {
+                if (mobileLive) return@LaunchedEffect
                 resetAutoHideTimer()
                 scope.launch {
                     delay(60)
@@ -939,8 +942,8 @@ fun PlayerScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black)
-                .pointerInput(owner, viewModel.isTvMode) {
-                    if (!viewModel.isTvMode) {
+                .pointerInput(owner, viewModel.isTvMode, mobileLive) {
+                    if (!viewModel.isTvMode && !mobileLive) {
                         detectTapGestures(
                             onTap = {
                                 if (overlayState != OverlayState.NONE) {
@@ -966,8 +969,8 @@ fun PlayerScreen(
                         )
                     }
                 }
-                .pointerInput(Unit) {
-                    if (!viewModel.isTvMode) {
+                .pointerInput(mobileLive) {
+                    if (!viewModel.isTvMode && !mobileLive) {
                         detectVerticalDragGestures(
                             onDragEnd = {
                                 if (media?.type == MediaType.LIVE && playlist.isNotEmpty()) {
@@ -989,8 +992,8 @@ fun PlayerScreen(
                         )
                     }
                 }
-                .pointerInput(Unit) {
-                    if (!viewModel.isTvMode) {
+                .pointerInput(mobileLive) {
+                    if (!viewModel.isTvMode && !mobileLive) {
                         detectHorizontalDragGestures(
                             onDragEnd = {
                                 if (media?.type != MediaType.LIVE) {
@@ -1363,7 +1366,29 @@ fun PlayerScreen(
             } ?: Modifier.fillMaxSize()
         )
 
-        if (detailsVisible) {
+        if (mobileLive && overlayState == OverlayState.NONE && !pictureOpen) {
+            LiveTouchSurface(
+                info = {
+                    quickInfoFocusTarget = QuickInfoFocusTarget.TV_TABLE
+                    overlayState = OverlayState.QUICK_INFO
+                },
+                channels = { overlayState = OverlayState.CATEGORIES },
+                timeline = {
+                    viewModel.prepareFavoriteTimeline()
+                    overlayState = OverlayState.FAVORITE_TIMELINE
+                },
+                change = { step ->
+                    if (playlist.isNotEmpty()) {
+                        val index = playlist.indexOfFirst { it.id == media?.id }
+                        val next = if (index < 0 && step < 0) playlist.lastIndex
+                            else (index + step + playlist.size) % playlist.size
+                        onMediaSelected(playlist[next])
+                    }
+                }
+            )
+        }
+
+        if (detailsVisible && (!mobileLive || overlayState == OverlayState.NONE)) {
             val format = detailVideoFormat
             val resolution = if (format != null && format.width > 0 && format.height > 0) {
                 "${videoQualityLabel(format.width, format.height)} · ${format.width}×${format.height}"
@@ -1591,6 +1616,9 @@ fun PlayerScreen(
         if (isQuickInfoVisible && media != null) {
             Box(modifier = Modifier.align(Alignment.BottomCenter)) {
                 QuickInfoOverlay(
+                    mobileRate = if (mobileLive && detailsVisible) speed?.let {
+                        String.format(Locale.getDefault(), "%.1f Mbit/s", it.bitsPerSecond / 1_000_000.0)
+                    } else null,
                     pictureFocus = pictureFocus,
                     onPicture = openPicture,
                     media = media,
@@ -1695,6 +1723,10 @@ fun PlayerScreen(
                 },
                 onDismiss = { overlayState = OverlayState.NONE }
             )
+        }
+
+        if (mobileLive && (isSubtitlesVisible || overlayState == OverlayState.AUDIO_TRACKS)) {
+            BackHandler { closeTrackModal() }
         }
 
         // --- SUBTITLES ---

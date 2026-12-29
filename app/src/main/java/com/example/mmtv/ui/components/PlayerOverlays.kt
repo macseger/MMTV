@@ -3,6 +3,8 @@ package com.example.mmtv.ui.components
 import androidx.compose.material.icons.filled.Tv
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.*
@@ -233,13 +235,13 @@ fun SubtitleOptionItem(label: String, isSelected: Boolean, modifier: Modifier = 
     }
 }
 
-private fun overlaySystemCategoryIcon(categoryId: String?): ImageVector? = when (categoryId) {
+internal fun overlaySystemCategoryIcon(categoryId: String?): ImageVector? = when (categoryId) {
     "ALL_CHANNELS" -> Icons.Default.LiveTv
     "FAVORITES" -> Icons.Default.StarBorder
     else -> null
 }
 
-private fun overlayCategoryDisplayTitle(title: String?, categoryId: String?): String {
+internal fun overlayCategoryDisplayTitle(title: String?, categoryId: String?): String {
     val rawTitle = title ?: ""
     return if (categoryId == "ALL_CHANNELS" || categoryId == "FAVORITES") {
         rawTitle.replaceFirst(Regex("^\\s*(?:📺|⭐)\\s*"), "")
@@ -408,7 +410,7 @@ fun ChannelListItem(
 }
 
 @Composable
-private fun ChannelProgramStatus(
+internal fun ChannelProgramStatus(
     channelId: Int,
     viewModel: MediaViewModel,
     hasFocus: Boolean,
@@ -429,9 +431,9 @@ private fun ChannelProgramStatus(
     if (epg != null) {
         Text(
             text = epg.title ?: "",
-            style = MaterialTheme.typography.bodyMedium,
+            style = if (com.example.mmtv.BuildConfig.IS_DEV) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
             color = if (hasFocus) Color.White else Secondary,
-            maxLines = 1,
+            maxLines = if (com.example.mmtv.BuildConfig.IS_DEV) Int.MAX_VALUE else 1,
             overflow = TextOverflow.Ellipsis
         )
 
@@ -624,6 +626,7 @@ private fun QuickGuide(
 
 @Composable
 fun QuickInfoOverlay(
+    mobileRate: String? = null,
     pictureFocus: FocusRequester,
     onPicture: (() -> Unit)?,
     media: MediaSource,
@@ -666,6 +669,30 @@ fun QuickInfoOverlay(
     val dateFormatter = remember { DateTimeFormatter.ofPattern("EEE d MMM").withLocale(Locale("sv", "SE")).withZone(ZoneId.systemDefault()) }
     val history = remember(viewModel.uiState.history) { 
         viewModel.uiState.history.filter { it.type == MediaType.LIVE }.take(10)
+    }
+
+    if (com.example.mmtv.BuildConfig.IS_DEV) {
+        val timing = epg?.let {
+            val start = it.startTimestamp ?: return@let ""
+            val end = it.stopTimestamp ?: return@let ""
+            fun time(seconds: Long) = timeFormatter.format(Instant.ofEpochSecond(seconds))
+            "${time(start)}–${time(end)} · ${((end - now) / 60).coerceAtLeast(0)} min kvar"
+        }.orEmpty()
+        val technical = listOfNotNull(
+            mobileRate,
+            videoFormat?.takeIf { it.height > 0 }?.let { "${it.width}×${it.height}" },
+            videoFormat?.frameRate?.takeIf { it > 0 }?.let { "${it.toInt()} FPS" },
+            audioFormat?.channelCount?.takeIf { it > 0 }?.let { if (it >= 6) "5.1" else "2.0" }
+        ).joinToString(" · ")
+        MobileQuickInfo(media, viewModel, categories.getOrNull(viewModel.lastLiveCategoryIndex)?.title.orEmpty(),
+            dateFormatter.format(Instant.ofEpochSecond(now)) + "  " + timeFormatter.format(Instant.ofEpochSecond(now)),
+            epg, timing, technical, history, favorites.any { it.type == media.type && it.id == media.id },
+            onTvGuideClick, onCategoryRequest, onPicture, onSubtitlesClick.takeIf { showSubtitles },
+            onAudioTracksClick.takeIf { showAudioTracks }, onRecentChannelClick, onCloseRequest) {
+            QuickGuide(viewModel.getCachedFullEpgForId(media.id), epg, now, timeFormatter,
+                Modifier.horizontalScroll(rememberScrollState()).width(650.dp))
+        }
+        return
     }
 
     Column(
@@ -1139,6 +1166,16 @@ fun SideOverlay(
     onOverlayStateChange: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
+    if (com.example.mmtv.BuildConfig.IS_DEV) {
+        if (isVisible) {
+            LaunchedEffect(Unit) { viewModel.prefetchEpgForCategory(viewModel.lastLiveCategoryIndex) }
+            MobileChannelPicker(categories, playlist, viewModel, categoryListState, channelListState,
+                overlayState == "CHANNELS", initialFocusedChannel?.id,
+                { if (it != viewModel.lastLiveCategoryIndex) onCategorySelected(it) },
+                onMediaSelected, onOverlayStateChange, onDismiss)
+        }
+        return
+    }
     SideEffect { OverlayDiagnostics.sideOverlayRecomposed() }
 
     var focusedChannel by remember { mutableStateOf(initialFocusedChannel) }

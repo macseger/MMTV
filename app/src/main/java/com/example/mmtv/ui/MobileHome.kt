@@ -152,7 +152,17 @@ internal fun MobileFavorites(vm: MediaViewModel, select: (MediaSource) -> Unit) 
     val favorites by vm.favorites.collectAsState()
     Column(Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
         Text("Favoriter", Modifier.padding(vertical = 12.dp), style = MaterialTheme.typography.titleLarge)
-        if (favorites.isEmpty()) Text("Inga favoriter ännu")
+        if (favorites.isEmpty()) {
+            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically)) {
+                Icon(Icons.Default.FavoriteBorder, null, Modifier.size(52.dp), tint = MaterialTheme.colorScheme.primary)
+                Text("Inga favoriter ännu", style = MaterialTheme.typography.titleMedium)
+                Text("Tryck på hjärtat i kanallistan eller välj Favorit i spelarens infopanel. För filmer och serier hittar du hjärtat på detaljsidan.",
+                    color = Color.LightGray, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+            }
+            return@Column
+        }
         LazyVerticalGrid(GridCells.Adaptive(104.dp), horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             items(favorites) { media ->

@@ -88,6 +88,23 @@ private fun PageButton(page: SettingsPage, selected: Boolean, wide: Boolean,
 
 @Composable
 internal fun SettingsLayout(tv: Boolean, content: @Composable (SettingsPage) -> Unit) {
+    if (com.example.mmtv.BuildConfig.IS_DEV) {
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            SettingsPage.entries.forEach { section ->
+                key(section) {
+                    Row(Modifier.padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Icon(section.icon, null, tint = SettingsFocus)
+                        Text(section.title, color = Color.White, fontWeight = FontWeight.Bold,
+                            style = MaterialTheme.typography.titleLarge)
+                    }
+                    content(section)
+                }
+            }
+        }
+        return
+    }
     var page by rememberSaveable { mutableStateOf(SettingsPage.CONTENT) }
     val pages = SettingsPage.entries
     val menu = remember { SettingsPage.entries.associateWith { FocusRequester() } }

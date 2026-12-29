@@ -1,6 +1,16 @@
 package com.example.mmtv.ui.components
 
 import android.view.KeyEvent
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.requiredWidth
+import androidx.compose.foundation.layout.wrapContentWidth
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.material3.TextButton
+import com.example.mmtv.BuildConfig
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -67,9 +77,9 @@ import java.time.format.DateTimeFormatter
 import kotlin.math.max
 import kotlin.math.min
 
-private val TimelineChannelWidth = 156.dp
+private val TimelineChannelWidth = if (BuildConfig.IS_DEV) 94.dp else 156.dp
 private val TimelineHeaderHeight = 52.dp
-private val TimelineRowHeight = 68.dp
+private val TimelineRowHeight = if (BuildConfig.IS_DEV) 58.dp else 68.dp
 private const val TimelineDpPerMinute = 3.5f
 private const val TimelineMarkerSeconds = 30 * 60L
 
@@ -107,52 +117,60 @@ fun FavoriteEpgTimeline(
             .fillMaxSize()
             .background(Color(0xF20A0A0A))
     ) {
-        when (state.status) {
-            FavoriteTimelineStatus.IDLE,
-            FavoriteTimelineStatus.LOADING -> TimelineMessage(
-                title = "Förbereder favoriternas TV-guide",
-                message = "Hämtar programinformation...",
-                showProgress = true
-            )
+        if (BuildConfig.IS_DEV) {
+            TextButton(onClick = onDismiss, modifier = Modifier.align(Alignment.TopEnd)) { Text("Stäng") }
+        }
+        val content: @Composable () -> Unit = {
+            when (state.status) {
+                FavoriteTimelineStatus.IDLE,
+                FavoriteTimelineStatus.LOADING -> TimelineMessage(
+                    title = "Förbereder favoriternas TV-guide",
+                    message = "Hämtar programinformation...",
+                    showProgress = true
+                )
 
-            FavoriteTimelineStatus.EMPTY -> TimelineMessage(
-                title = "Inga favoritkanaler ännu",
-                message = "Här visas endast kanaler som du lagt till som favoriter.\n" +
-                    "Lägg till en favorit genom att öppna infopanelen på en kanal och välja Favorit."
-            )
+                FavoriteTimelineStatus.EMPTY -> TimelineMessage(
+                    title = "Inga favoritkanaler ännu",
+                    message = "Här visas endast kanaler som du lagt till som favoriter.\n" +
+                        "Lägg till en favorit genom att öppna infopanelen på en kanal och välja Favorit."
+                )
 
-            FavoriteTimelineStatus.ERROR -> TimelineMessage(
-                title = "TV-guiden kunde inte visas",
-                message = state.errorMessage ?: "Kunde inte läsa in programinformationen."
-            )
+                FavoriteTimelineStatus.ERROR -> TimelineMessage(
+                    title = "TV-guiden kunde inte visas",
+                    message = state.errorMessage ?: "Kunde inte läsa in programinformationen."
+                )
 
-            FavoriteTimelineStatus.READY -> {
-                if (state.rows.isEmpty()) {
-                    TimelineMessage(
-                        title = "Inga favoritkanaler ännu",
-                        message = "Här visas endast kanaler som du lagt till som favoriter.\n" +
-                            "Lägg till en favorit genom att öppna infopanelen på en kanal och välja Favorit."
-                    )
-                } else if (state.windowEndTimestamp <= state.windowStartTimestamp) {
-                    TimelineMessage(
-                        title = "TV-guiden kunde inte visas",
-                        message = "Tidsintervallet för programguiden är ogiltigt."
-                    )
-                } else {
-                    key(state.cacheKey) {
-                        FavoriteTimelineReady(
-                            observeGuide = observeGuide,
-                            rows = state.rows,
-                            windowStartTimestamp = state.windowStartTimestamp,
-                            windowEndTimestamp = state.windowEndTimestamp,
-                            initialChannelId = initialChannelId,
-                            onChannelSelected = onChannelSelected,
-                            onDismiss = onDismiss
+                FavoriteTimelineStatus.READY -> {
+                    if (state.rows.isEmpty()) {
+                        TimelineMessage(
+                            title = "Inga favoritkanaler ännu",
+                            message = "Här visas endast kanaler som du lagt till som favoriter.\n" +
+                                "Lägg till en favorit genom att öppna infopanelen på en kanal och välja Favorit."
                         )
+                    } else if (state.windowEndTimestamp <= state.windowStartTimestamp) {
+                        TimelineMessage(
+                            title = "TV-guiden kunde inte visas",
+                            message = "Tidsintervallet för programguiden är ogiltigt."
+                        )
+                    } else {
+                        key(state.cacheKey) {
+                            FavoriteTimelineReady(
+                                observeGuide = observeGuide,
+                                rows = state.rows,
+                                windowStartTimestamp = state.windowStartTimestamp,
+                                windowEndTimestamp = state.windowEndTimestamp,
+                                initialChannelId = initialChannelId,
+                                onChannelSelected = onChannelSelected,
+                                onDismiss = onDismiss
+                            )
+                        }
                     }
                 }
             }
         }
+        if (BuildConfig.IS_DEV) {
+            Box(Modifier.fillMaxSize().padding(top = 48.dp)) { content() }
+        } else content()
     }
 }
 
@@ -279,13 +297,21 @@ private fun FavoriteTimelineReady(
                 TimelineDpPerMinute * density.density).toInt()
             horizontalOffsetPx = (targetPx - (timelineViewportWidthPx * 0.3f).toInt())
                 .coerceIn(0, maximumOffsetPx())
-            keepProgramVisible(targetProgram)
+            if (BuildConfig.IS_DEV) {
+                val nowPx = ((nowTimestamp - windowStartTimestamp) / 60f * TimelineDpPerMinute * density.density).toInt()
+                horizontalOffsetPx = (nowPx - timelineViewportWidthPx / 4).coerceIn(0, maximumOffsetPx())
+            } else keepProgramVisible(targetProgram)
         }
     }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .then(if (BuildConfig.IS_DEV) Modifier.draggable(
+                state = rememberDraggableState { delta ->
+                    horizontalOffsetPx = (horizontalOffsetPx - delta).toInt().coerceIn(0, maximumOffsetPx())
+                }, orientation = Orientation.Horizontal
+            ) else Modifier)
             .focusRequester(focusRequester)
             .onPreviewKeyEvent { event ->
                 if (event.nativeKeyEvent.action != KeyEvent.ACTION_DOWN) return@onPreviewKeyEvent false
@@ -332,7 +358,7 @@ private fun FavoriteTimelineReady(
                 state = listState,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(TimelineRowHeight * 7)
+                    .then(if (BuildConfig.IS_DEV) Modifier.fillMaxHeight() else Modifier.height(TimelineRowHeight * 7))
             ) {
                 itemsIndexed(
                     items = timelineRows,
@@ -347,6 +373,7 @@ private fun FavoriteTimelineReady(
                         selectedProgramIndex = selectedProgramIndex,
                         timelineWidth = timelineWidth,
                         horizontalOffsetPx = horizontalOffsetPx,
+                        play = { onChannelSelected(row.source.channel) },
                         nowTimestamp = nowTimestamp
                     )
                 }
@@ -398,14 +425,14 @@ private fun TimelineHeader(
                 .width(TimelineChannelWidth)
                 .fillMaxHeight()
                 .background(Color(0xFF080808))
-                .padding(horizontal = 18.dp),
+                .padding(horizontal = if (BuildConfig.IS_DEV) 5.dp else 18.dp),
             contentAlignment = Alignment.CenterStart
         ) {
             Column {
                 Text(
-                    text = "FAVORITER",
+                    text = if (BuildConfig.IS_DEV) "Favoriter" else "FAVORITER",
                     color = Color.White,
-                    style = MaterialTheme.typography.titleMedium,
+                    style = if (BuildConfig.IS_DEV) MaterialTheme.typography.labelMedium else MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.ExtraBold
                 )
                 Text(
@@ -426,7 +453,8 @@ private fun TimelineHeader(
             Box(
                 modifier = Modifier
                     .offset { IntOffset(-horizontalOffsetPx, 0) }
-                    .width(timelineWidth)
+                    .then(if (BuildConfig.IS_DEV) Modifier.wrapContentWidth(Alignment.Start, unbounded = true)
+                        .requiredWidth(timelineWidth) else Modifier.width(timelineWidth))
                     .fillMaxHeight()
             ) {
                 markers.forEach { marker ->
@@ -460,13 +488,16 @@ private fun FavoriteTimelineChannelRow(
     selectedProgramIndex: Int,
     timelineWidth: Dp,
     horizontalOffsetPx: Int,
+    play: () -> Unit,
     nowTimestamp: Long
 ) {
     val isSelectedChannel = index == selectedChannelIndex
+    val leftEdge = with(LocalDensity.current) { horizontalOffsetPx.toDp() }
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .height(TimelineRowHeight)
+            .then(if (BuildConfig.IS_DEV) Modifier.clickable(onClick = play) else Modifier)
             .border(0.5.dp, Color.White.copy(alpha = 0.05f))
     ) {
         TimelineChannelCell(
@@ -490,17 +521,20 @@ private fun FavoriteTimelineChannelRow(
                 Box(
                     modifier = Modifier
                         .offset { IntOffset(-horizontalOffsetPx, 0) }
-                        .width(timelineWidth)
+                        .then(if (BuildConfig.IS_DEV) Modifier.wrapContentWidth(Alignment.Start, unbounded = true)
+                        .requiredWidth(timelineWidth) else Modifier.width(timelineWidth))
                         .fillMaxHeight()
                 ) {
                     row.programs.forEachIndexed { programIndex, program ->
                         val selected = isSelectedChannel && programIndex == selectedProgramIndex
                         val current = nowTimestamp in
                             program.clippedStartTimestamp until program.clippedEndTimestamp
+                        val hidden = if (BuildConfig.IS_DEV) (leftEdge - program.x).coerceIn(0.dp, program.width) else 0.dp
+                        if (BuildConfig.IS_DEV && hidden == program.width) return@forEachIndexed
                         Box(
                             modifier = Modifier
-                                .offset(x = program.x)
-                                .width(program.width)
+                                .offset(x = program.x + hidden)
+                                .width(program.width - hidden)
                                 .fillMaxHeight()
                                 .padding(horizontal = 1.dp, vertical = 6.dp)
                                 .clip(RoundedCornerShape(6.dp))
@@ -527,9 +561,9 @@ private fun FavoriteTimelineChannelRow(
                                 text = program.listing.title?.takeIf { it.isNotBlank() }
                                     ?: "Programinformation saknas",
                                 color = Color.White,
-                                style = MaterialTheme.typography.bodyMedium,
+                                style = if (BuildConfig.IS_DEV) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
                                 fontWeight = if (selected || current) FontWeight.Bold else FontWeight.Medium,
-                                maxLines = 1,
+                                maxLines = if (BuildConfig.IS_DEV) 2 else 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
@@ -568,8 +602,8 @@ private fun TimelineChannelCell(
         if (picon != null && !piconLoadFailed) {
             AsyncImage(
                 model = picon,
-                contentDescription = null,
-                modifier = Modifier.size(58.dp),
+                contentDescription = if (BuildConfig.IS_DEV) channel.title else null,
+                modifier = Modifier.size(if (BuildConfig.IS_DEV) 38.dp else 58.dp),
                 contentScale = ContentScale.Fit,
                 onError = { piconLoadFailed = true }
             )
@@ -597,10 +631,11 @@ private fun TimelineMessage(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .padding(48.dp),
+            .padding(if (BuildConfig.IS_DEV) 14.dp else 48.dp),
         contentAlignment = Alignment.Center
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Column(modifier = if (BuildConfig.IS_DEV) Modifier.verticalScroll(rememberScrollState()) else Modifier,
+            horizontalAlignment = Alignment.CenterHorizontally) {
             if (showProgress) {
                 CircularProgressIndicator(
                     modifier = Modifier.size(36.dp),

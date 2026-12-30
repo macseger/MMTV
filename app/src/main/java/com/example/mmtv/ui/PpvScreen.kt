@@ -21,7 +21,10 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.mmtv.model.*
+import kotlinx.coroutines.flow.first
 import java.time.*
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -45,7 +48,7 @@ internal fun PpvScreen(
 ) {
     val status by viewModel.catalogStatus.collectAsState()
     val selected = viewModel.selectedSyncCategories(MediaType.LIVE)
-    var groups by remember(selected) { mutableStateOf<List<GroupedMedia>>(emptyList()) }
+    var groups by remember(selected) { mutableStateOf<List<GroupedMedia>?>(null) }
     var provider by rememberSaveable { mutableStateOf<String?>(null) }
     var day by rememberSaveable { mutableIntStateOf(-1) }
     var reserves by rememberSaveable { mutableStateOf(false) }
@@ -59,7 +62,7 @@ internal fun PpvScreen(
         failed = false
         try {
             groups = viewModel.readPpv(selected)
-            if (groups.none { it.categoryId == provider }) provider = null
+            if (groups.orEmpty().none { it.categoryId == provider }) provider = null
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -78,8 +81,8 @@ internal fun PpvScreen(
     val today = now.toLocalDate()
     val mappings = viewModel.channelToEpgMap.toMap()
     val guides = viewModel.fullEpgData.toMap()
-    val events by produceState(emptyList<PpvEvent>(), groups, mappings, guides, now) {
-        val catalog = groups
+    val parsed by produceState<List<PpvEvent>?>(null, groups, mappings, guides, now) {
+        val catalog = groups ?: return@produceState
         val instant = now
         value = withContext(Dispatchers.Default) {
             catalog.flatMap { group ->
@@ -90,6 +93,7 @@ internal fun PpvScreen(
             }.sortedWith(ppvOrder)
         }
     }
+    val events = parsed.orEmpty()
     val scoped = remember(events, provider) { events.filter { provider == null || it.media.categoryId == provider } }
     val hidden = if (reserves) 0 else scoped.count { it.reserve }
     val visible = remember(scoped, day, reserves, today) {
@@ -101,8 +105,48 @@ internal fun PpvScreen(
     val list = rememberLazyListState()
     val filters = remember { FocusRequester() }
     var inFilters by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) { if (viewModel.isTvMode) filters.requestFocus() }
-    LaunchedEffect(provider, day, reserves) { list.scrollToItem(0) }
+    // Only restore a selection saved by the previous composition, never on the way to playback.
+    var savedId by rememberSaveable { mutableStateOf<Int?>(null) }
+    var savedIndex by rememberSaveable { mutableIntStateOf(0) }
+    var restoring by remember { mutableStateOf(savedId != null) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val cardFocus = remember { FocusRequester() }
+    val target = remember(restoring, visible) {
+        if (!restoring) null else visible.firstOrNull { it.media.id == savedId }
+            ?: visible.getOrNull(savedIndex.coerceAtMost(visible.lastIndex))
+    }
+
+    // rememberLazyListState already saves the first visible row and its pixel offset.
+    val selection = Triple(provider, day, reserves)
+    var previousSelection by remember { mutableStateOf(selection) }
+    LaunchedEffect(selection) {
+        if (previousSelection != selection && !restoring) list.scrollToItem(0)
+        previousSelection = selection
+    }
+    LaunchedEffect(Unit) {
+        if (viewModel.isTvMode && !restoring) filters.requestFocus()
+    }
+    LaunchedEffect(target, sections, failed, parsed != null, loading, startup, updating) {
+        if (!restoring || loading || (parsed == null && !failed)) return@LaunchedEffect
+        if (target == null && !failed && (startup || updating)) return@LaunchedEffect
+        lifecycle.currentStateFlow.first { it == Lifecycle.State.RESUMED }
+        if (target == null) {
+            filters.requestFocus()
+        } else {
+            // Include the date headers when translating the event position to a lazy list row.
+            val row = visible.indexOf(target) + sections.keys.indexOf(target.date) + 1
+            snapshotFlow { list.layoutInfo.totalItemsCount }.first { it == visible.size + sections.size }
+            if (list.layoutInfo.visibleItemsInfo.none { it.key == target.media.id }) {
+                list.scrollToItem(row)
+            }
+            snapshotFlow { list.layoutInfo.visibleItemsInfo }.first { rows ->
+                rows.any { it.key == target.media.id }
+            }
+            cardFocus.requestFocus()
+        }
+        restoring = false
+        savedId = null
+    }
 
     Row(Modifier.fillMaxSize().background(Color(0xFF090E11)).onPreviewKeyEvent {
         when {
@@ -133,7 +177,7 @@ internal fun PpvScreen(
             Choice("Visa även reservkanaler", reserves) { reserves = !reserves }
             Text("LEVERANTÖR", Modifier.padding(top = 10.dp), color = muted, fontSize = 12.sp)
             Choice("Alla leverantörer", provider == null) { provider = null }
-            groups.forEach { group ->
+            groups.orEmpty().forEach { group ->
                 Choice(group.title.orEmpty(), provider == group.categoryId) { provider = group.categoryId }
             }
         }
@@ -144,12 +188,12 @@ internal fun PpvScreen(
             if (visible.isEmpty() && !failed) {
                 Text(when {
                     loading || startup || updating -> "Läser in evenemang …"
-                    groups.isEmpty() -> "Inga valda PPV-kategorier i TV-katalogen."
+                    groups.orEmpty().isEmpty() -> "Inga valda PPV-kategorier i TV-katalogen."
                     day >= 0 -> "Inga evenemang för dagen. Välj Alla datum för att se även odaterade sändningar."
                     else -> "Inga evenemang med de valda filtren."
                 }, Modifier.padding(top = 28.dp), color = Color.White)
             }
-            LazyColumn(state = list, verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            if (visible.isNotEmpty()) LazyColumn(state = list, verticalArrangement = Arrangement.spacedBy(7.dp)) {
                 sections.forEach { (date, rows) ->
                     item {
                         Text(when (date) {
@@ -160,7 +204,14 @@ internal fun PpvScreen(
                         }, Modifier.padding(top = 10.dp), color = muted, fontWeight = FontWeight.Bold)
                     }
                     items(rows, key = { it.media.id }) { event ->
-                        EventCard(event, today) { onMediaSelected(event.media, playlist) }
+                        val modifier = if (event == target) Modifier.focusRequester(cardFocus) else Modifier
+                        EventCard(event, today, modifier) {
+                            if (viewModel.isTvMode) {
+                                savedId = event.media.id
+                                savedIndex = visible.indexOf(event)
+                            }
+                            onMediaSelected(event.media, playlist)
+                        }
                     }
                 }
             }
@@ -187,8 +238,8 @@ private fun Choice(label: String, selected: Boolean, modifier: Modifier = Modifi
 }
 
 @Composable
-private fun EventCard(event: PpvEvent, today: LocalDate, click: () -> Unit) {
-    Panel(Modifier, false, click) {
+private fun EventCard(event: PpvEvent, today: LocalDate, modifier: Modifier, click: () -> Unit) {
+    Panel(modifier, false, click) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(event.provider, Modifier.weight(1f), color = accent, fontSize = 15.sp, fontWeight = FontWeight.Bold)
             Text(event.date?.label(today) ?: "Okänt datum", color = muted, fontSize = 13.sp)

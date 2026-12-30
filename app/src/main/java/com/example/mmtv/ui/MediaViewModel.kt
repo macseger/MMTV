@@ -1578,17 +1578,34 @@ class MediaViewModel(
 
     fun isArchiveEpgLoading(id: Int): Boolean = archiveEpgLoading[id] == true
 
+    private val archiveErrors = mutableStateMapOf<Int, Boolean>()
+    fun archiveFailed(id: Int) = archiveErrors[id] == true
+
+    internal suspend fun readCachedArchives(ids: Set<Int>) {
+        val cached = _repository.cachedArchives(ids)
+        cached.forEach { (id, rows) ->
+            if (!isArchiveEpgLoading(id)) archiveEpgData[id] = rows
+        }
+    }
+
     fun loadArchiveEpg(media: MediaSource) {
         if (media.type != MediaType.LIVE || media.tvArchive != true ||
             !fetchingArchiveEpgIds.add(media.id)) return
+        archiveErrors.remove(media.id)
         archiveEpgLoading[media.id] = true
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val listings = _repository.getFreshArchiveEpg(media.id)
                 withContext(Dispatchers.Main) { archiveEpgData[media.id] = listings }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                withContext(Dispatchers.Main) { archiveErrors[media.id] = true }
             } finally {
-                fetchingArchiveEpgIds.remove(media.id)
-                withContext(Dispatchers.Main) { archiveEpgLoading[media.id] = false }
+                withContext(Dispatchers.Main + kotlinx.coroutines.NonCancellable) {
+                    archiveEpgLoading[media.id] = false
+                    fetchingArchiveEpgIds.remove(media.id)
+                }
             }
         }
     }

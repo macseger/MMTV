@@ -137,18 +137,38 @@ class MediaRepository(
     // Interna minnescachar för att undvika SQLite LIKE-sökningar vid skroll
     private val epgCache = java.util.Collections.synchronizedMap(mutableMapOf<String, List<EpgListing>>())
     private val iconCache = java.util.Collections.synchronizedMap(mutableMapOf<String, String?>())
-    suspend fun getFreshArchiveEpg(streamId: Int): List<EpgListing> = withContext(Dispatchers.IO) {
-        val login = session.getLogin() ?: return@withContext emptyList()
-        runCatching {
-            getCachedOrFetch("channel_epg_archive_$streamId", {
-                api.getChannelEpg(login.second, login.third, streamId, limit = 200)
-            }, object : TypeToken<EpgResponse>() {}, maxAgeMs = 5 * 60_000L).listings.orEmpty().map { listing ->
-                listing.copy(
-                    title = decodeEpgText(listing.title),
-                    description = decodeEpgText(listing.description)
-                )
+    private val archiveLifetime = 5 * 60_000L
+
+    private fun EpgResponse.archiveListings() = requireNotNull(listings).map { listing ->
+        listing.copy(title = decodeEpgText(listing.title), description = decodeEpgText(listing.description))
+    }
+
+    // Cache-only path for the aggregate view. A miss must never fall through to the API.
+    internal suspend fun cachedArchives(ids: Set<Int>) = withContext(Dispatchers.IO) {
+        ensureCurrent()
+        val prefix = "${accountCacheKey()}_channel_epg_archive_"
+        val result = mutableMapOf<Int, List<EpgListing>>()
+        for (id in ids) {
+            currentCoroutineContext().ensureActive()
+            val file = File(cacheDir, "$prefix$id.json")
+            if (!RefreshPolicy.fresh(file.lastModified(), archiveLifetime)) continue
+            try {
+                val response = file.bufferedReader().use { gson.fromJson(it, EpgResponse::class.java) }
+                if (response.usableArchive()) result[id] = response.archiveListings()
+            } catch (_: Exception) {
+                // A corrupt entry is a local miss. Only explicit selection may reload it.
             }
-        }.getOrDefault(emptyList())
+        }
+        ensureCurrent()
+        result
+    }
+
+    suspend fun getFreshArchiveEpg(streamId: Int): List<EpgListing> = withContext(Dispatchers.IO) {
+        ensureCurrent()
+        val login = requireNotNull(session.getLogin())
+        getCachedOrFetch("channel_epg_archive_$streamId", {
+            api.getChannelEpg(login.second, login.third, streamId, limit = 200)
+        }, object : TypeToken<EpgResponse>() {}, maxAgeMs = archiveLifetime).archiveListings()
     }
 
     private fun getPiconFileMap(): Map<String, String> {
@@ -1320,7 +1340,8 @@ class MediaRepository(
                 val cached = gson.fromJson<T>(json, typeToken.type)
                 val usable = when (cached) {
                     is List<*> -> cached.isNotEmpty()
-                    is EpgResponse -> cached.listings.orEmpty().any { (it.stopTimestamp ?: 0L) > now / 1000 }
+                    is EpgResponse -> if (cacheKey.startsWith("channel_epg_archive_")) cached.usableArchive()
+                        else cached.listings.orEmpty().any { (it.stopTimestamp ?: 0L) > now / 1000 }
                     else -> cached != null
                 }
                 if (usable && valid(cached)) {

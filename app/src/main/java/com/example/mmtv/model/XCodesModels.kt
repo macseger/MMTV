@@ -177,7 +177,9 @@ data class EpgListing(
     val end: String?,
     @SerializedName("start_timestamp") val startTimestamp: Long?,
     @SerializedName("stop_timestamp") val stopTimestamp: Long?,
-    val icon: String? = null
+    val icon: String? = null,
+    @SerializedName("has_archive") @JsonAdapter(XtreamArchiveFlagAdapter::class)
+    val hasArchive: Boolean? = null
 )
 
 data class GroupedMedia(

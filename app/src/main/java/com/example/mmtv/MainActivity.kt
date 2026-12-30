@@ -121,7 +121,7 @@ class MainActivity : AppCompatActivity() {
     private var firstFocus = true
 
     private fun markStartup(phase: String) {
-        if (Log.isLoggable("MMTVStart", Log.DEBUG)) {
+        if (BuildConfig.IS_DEV || Log.isLoggable("MMTVStart", Log.DEBUG)) {
             Log.d("MMTVStart", "$phase elapsed_ms=${SystemClock.elapsedRealtime() - launchTime}")
         }
     }
@@ -308,7 +308,7 @@ class MainActivity : AppCompatActivity() {
                         val installPermissionLauncher = rememberLauncherForActivityResult(
                             ActivityResultContracts.StartActivityForResult()
                         ) {
-                            if (waitingForInstallPermission) {
+                            if (!BuildConfig.IS_DEV && waitingForInstallPermission) {
                                 waitingForInstallPermission = false
                                 if (UpdateManager(context).canRequestPackageInstalls()) {
                                     startPendingUpdate()
@@ -562,23 +562,10 @@ class MainActivity : AppCompatActivity() {
                                     }
 
                                     composable("ppv") {
-                                        val ppvCategories = sharedViewModel.uiState.ppvCategories
-                                        
                                         PpvScreen(
-                                            groupedList = ppvCategories,
                                             viewModel = sharedViewModel,
-                                            initialCategoryIndex = sharedViewModel.lastPpvCategoryIndex,
-                                            isTvMode = sharedViewModel.isTvMode,
-                                            onCategoryChanged = { index ->
-                                                sharedViewModel.lastPpvCategoryIndex = index
-                                                val category = ppvCategories.getOrNull(index)
-                                                if (category != null && category.items.isEmpty()) {
-                                                    sharedViewModel.loadItemsForCategory(MediaType.LIVE, category.categoryId)
-                                                }
-                                            },
-                                            onMediaSelected = { media -> 
+                                            onMediaSelected = { media, currentPlaylist ->
                                                 sharedViewModel.addToHistory(media)
-                                                val currentPlaylist = sharedViewModel.uiState.ppvCategories.getOrNull(sharedViewModel.lastPpvCategoryIndex)?.items ?: emptyList()
                                                 playMedia(navController, media, sessionManager, sharedViewModel, currentPlaylist)
                                             },
                                             topBarFocusRequester = topBarHomeFocusRequester
@@ -634,23 +621,10 @@ class MainActivity : AppCompatActivity() {
                                     }
 
                                     composable("ppv") {
-                                        val ppvCategories = sharedViewModel.uiState.ppvCategories
-                                        
                                         PpvScreen(
-                                            groupedList = ppvCategories,
                                             viewModel = sharedViewModel,
-                                            initialCategoryIndex = sharedViewModel.lastPpvCategoryIndex,
-                                            isTvMode = sharedViewModel.isTvMode,
-                                            onCategoryChanged = { index ->
-                                                sharedViewModel.lastPpvCategoryIndex = index
-                                                val category = ppvCategories.getOrNull(index)
-                                                if (category != null && category.items.isEmpty()) {
-                                                    sharedViewModel.loadItemsForCategory(MediaType.LIVE, category.categoryId)
-                                                }
-                                            },
-                                            onMediaSelected = { media -> 
+                                            onMediaSelected = { media, currentPlaylist ->
                                                 sharedViewModel.addToHistory(media)
-                                                val currentPlaylist = sharedViewModel.uiState.ppvCategories.getOrNull(sharedViewModel.lastPpvCategoryIndex)?.items ?: emptyList()
                                                 playMedia(navController, media, sessionManager, sharedViewModel, currentPlaylist)
                                             },
                                             topBarFocusRequester = topBarHomeFocusRequester
@@ -699,23 +673,10 @@ class MainActivity : AppCompatActivity() {
                                     }
 
                                     composable("ppv") {
-                                        val ppvCategories = sharedViewModel.uiState.ppvCategories
-                                        
                                         PpvScreen(
-                                            groupedList = ppvCategories,
                                             viewModel = sharedViewModel,
-                                            initialCategoryIndex = sharedViewModel.lastPpvCategoryIndex,
-                                            isTvMode = sharedViewModel.isTvMode,
-                                            onCategoryChanged = { index ->
-                                                sharedViewModel.lastPpvCategoryIndex = index
-                                                val category = ppvCategories.getOrNull(index)
-                                                if (category != null && category.items.isEmpty()) {
-                                                    sharedViewModel.loadItemsForCategory(MediaType.LIVE, category.categoryId)
-                                                }
-                                            },
-                                            onMediaSelected = { media -> 
+                                            onMediaSelected = { media, currentPlaylist ->
                                                 sharedViewModel.addToHistory(media)
-                                                val currentPlaylist = sharedViewModel.uiState.ppvCategories.getOrNull(sharedViewModel.lastPpvCategoryIndex)?.items ?: emptyList()
                                                 playMedia(navController, media, sessionManager, sharedViewModel, currentPlaylist)
                                             },
                                             topBarFocusRequester = topBarHomeFocusRequester
@@ -772,23 +733,10 @@ class MainActivity : AppCompatActivity() {
                                     }
 
                                     composable("ppv") {
-                                        val ppvCategories = sharedViewModel.uiState.ppvCategories
-                                        
                                         PpvScreen(
-                                            groupedList = ppvCategories,
                                             viewModel = sharedViewModel,
-                                            initialCategoryIndex = sharedViewModel.lastPpvCategoryIndex,
-                                            isTvMode = sharedViewModel.isTvMode,
-                                            onCategoryChanged = { index ->
-                                                sharedViewModel.lastPpvCategoryIndex = index
-                                                val category = ppvCategories.getOrNull(index)
-                                                if (category != null && category.items.isEmpty()) {
-                                                    sharedViewModel.loadItemsForCategory(MediaType.LIVE, category.categoryId)
-                                                }
-                                            },
-                                            onMediaSelected = { media -> 
+                                            onMediaSelected = { media, currentPlaylist ->
                                                 sharedViewModel.addToHistory(media)
-                                                val currentPlaylist = sharedViewModel.uiState.ppvCategories.getOrNull(sharedViewModel.lastPpvCategoryIndex)?.items ?: emptyList()
                                                 playMedia(navController, media, sessionManager, sharedViewModel, currentPlaylist)
                                             },
                                             topBarFocusRequester = topBarHomeFocusRequester

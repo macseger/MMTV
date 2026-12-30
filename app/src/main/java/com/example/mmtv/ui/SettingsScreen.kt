@@ -292,28 +292,30 @@ internal fun SettingsScreen(
                             value = if (isTvMode) "TV" else "MOBIL",
                             onClick = { onToggleTvMode(!isTvMode) }
                         )
-                        val title = when {
-                            appUpdateVersion != null -> "Uppdatering tillgänglig: $appUpdateVersion"
-                            isAppUpToDate -> "Du har senaste versionen"
-                            appUpdateError != null -> appUpdateError
-                            else -> "Sök efter uppdatering"
-                        }
-                        val subtitle = when {
-                            appUpdateVersion != null -> "Klicka för att ladda ner och installera"
-                            isAppUpToDate -> "Ingen nyare version hittades"
-                            appUpdateError != null -> "Tryck för att försöka igen"
-                            else -> "Kontrollera om det finns en ny version av MMTV"
-                        }
-
-                        SettingsAction(
-                            title = title,
-                            subtitle = subtitle,
-                            icon = if (appUpdateVersion != null) Icons.Default.SystemUpdate else Icons.Default.Update,
-                            isLoading = isCheckingForAppUpdate,
-                            onClick = {
-                                if (appUpdateVersion != null) onStartUpdate() else onCheckForUpdate()
+                        if (!BuildConfig.IS_DEV) {
+                            val title = when {
+                                appUpdateVersion != null -> "Uppdatering tillgänglig: $appUpdateVersion"
+                                isAppUpToDate -> "Du har senaste versionen"
+                                appUpdateError != null -> appUpdateError
+                                else -> "Sök efter uppdatering"
                             }
-                        )
+                            val subtitle = when {
+                                appUpdateVersion != null -> "Klicka för att ladda ner och installera"
+                                isAppUpToDate -> "Ingen nyare version hittades"
+                                appUpdateError != null -> "Tryck för att försöka igen"
+                                else -> "Kontrollera om det finns en ny version av MMTV"
+                            }
+
+                            SettingsAction(
+                                title = title,
+                                subtitle = subtitle,
+                                icon = if (appUpdateVersion != null) Icons.Default.SystemUpdate else Icons.Default.Update,
+                                isLoading = isCheckingForAppUpdate,
+                                onClick = {
+                                    if (appUpdateVersion != null) onStartUpdate() else onCheckForUpdate()
+                                }
+                            )
+                        }
                         SettingsAction(
                             title = "Byt serveradress",
                             subtitle = host,

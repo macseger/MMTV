@@ -1,0 +1,7 @@
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@drawable/mmtv_tv_banner" />
+    <item>
+        <inset android:drawable="@drawable/dev_badge" android:insetLeft="68%"
+            android:insetRight="3%" android:insetTop="4%" android:insetBottom="77%" />
+    </item>
+</layer-list>

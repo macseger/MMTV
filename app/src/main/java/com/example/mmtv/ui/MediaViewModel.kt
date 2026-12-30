@@ -227,7 +227,7 @@ class MediaViewModel(
 
     override fun onCleared() {
         stopAndResetPlayer()
-        updateManager.detach()
+        updateManager?.detach()
         super.onCleared()
         exoPlayer?.release()
         exoPlayer = null
@@ -399,6 +399,16 @@ class MediaViewModel(
     val channelToEpgMap = mutableStateMapOf<Int, String>()
 
     var lastLiveCategoryIndex by mutableIntStateOf(0)
+    internal suspend fun readPpv(selected: Set<String>) = withContext(Dispatchers.IO) {
+        val categories = mediaDao.getCategoriesByType(MediaType.LIVE)
+            .filter { it.categoryId in selected && isPpvCategory(it.categoryName) }
+            .map { GroupedMedia(it.categoryName, emptyList(), it.categoryId) }
+        val ids = categories.mapNotNull { it.categoryId }.toSet()
+        val rows = if (ids.isEmpty()) emptyList() else mediaDao.getMediaByType(MediaType.LIVE)
+            .filter { it.categoryId in ids }.map { it.toMediaSource() }
+        ppvGroups(categories, rows, selected)
+    }
+
     var lastPpvCategoryIndex by mutableIntStateOf(0)
     var lastMovieCategoryIndex by mutableIntStateOf(0)
     var lastSeriesCategoryIndex by mutableIntStateOf(0)
@@ -2079,18 +2089,19 @@ class MediaViewModel(
     var appUpdateError by mutableStateOf<String?>(null)
     var isDownloadingAppUpdate by mutableStateOf(false)
 
-    private val updateManager = com.example.mmtv.util.UpdateManager(context.applicationContext)
+    private val updateManager = if (BuildConfig.IS_DEV) null else com.example.mmtv.util.UpdateManager(context.applicationContext)
 
     fun restoreAppUpdate(onResult: (com.example.mmtv.util.UpdateInstallResult) -> Unit) {
-        if (updateManager.hasPendingDownload()) startAppUpdate(onResult)
+        if (updateManager?.hasPendingDownload() == true) startAppUpdate(onResult)
     }
 
     fun checkForAppUpdate() {
+        val manager = updateManager ?: return
         viewModelScope.launch {
             isCheckingForAppUpdate = true
             isAppUpToDate = false
             appUpdateError = null
-            val result = updateManager.checkForUpdates(BuildConfig.VERSION_NAME)
+            val result = manager.checkForUpdates(BuildConfig.VERSION_NAME)
             appUpdateInfo = result.updateInfo
             isAppUpToDate = result.isUpToDate
             appUpdateError = result.errorMessage
@@ -2101,7 +2112,7 @@ class MediaViewModel(
     fun startAppUpdate(
         onResult: (com.example.mmtv.util.UpdateInstallResult) -> Unit = {}
     ) {
-        if (isDownloadingAppUpdate) return
+        if (updateManager == null || isDownloadingAppUpdate) return
         val info = appUpdateInfo
         if (info == null && !updateManager.hasPendingDownload()) return
         isDownloadingAppUpdate = true
